@@ -133,3 +133,126 @@ the [security policy](https://github.com/mimiMonads/knitting/blob/main/SECURITY.
 ## License
 
 [Apache-2.0](LICENSE).
+
+## Standalone channels
+
+`KnitChannel` exposes the worker frame codec as a two-ended shared-memory
+connection. It does not start a worker or execute functions. The creator chooses
+function names and their IDs; the peer may supply its own functions for lookup.
+Each received message contains the numeric `id`, optional `name` and local
+`fn`, and the `value` sent with it.
+
+```ts
+import { KnitChannel } from "knitting";
+
+const square = (n: number) => n * n;
+const channel = KnitChannel.create({
+  functions: { square },
+  // A named mapping lets an independent process reopen the same memory.
+  memory: { mode: "create", name: "/my-knit-channel" },
+});
+const metadata = channel.toMetadata(); // Send this through your bootstrap/IPC.
+
+// In the other process, after receiving metadata:
+const peer = KnitChannel.connect(metadata, { functions: { square } });
+
+// Send by registered function, name, numeric ID, or the typed proxy.
+const sent = channel.to.square(4);
+const message = await peer.next();
+if (!message.done && message.value.fn) {
+  console.log(message.value.fn(message.value.value as number)); // 16
+}
+await sent;
+await peer.shutdown();
+await channel.shutdown();
+```
+
+The example shows both endpoints together for clarity; normally the peer opens
+metadata in another process. Metadata describes a mapping and does **not** pass
+an OS file descriptor. Use a named mapping or arrange descriptor inheritance or
+transfer separately. Only one peer may connect. Both endpoints may send and
+receive, and `for await (const message of channel)` consumes incoming frames.
+Functions are local references, never serialized or run automatically. Numeric
+IDs can also be used without a function registry; unknown IDs have no name or
+function. Register the same names on the peer to resolve `fn` there.
+
+`send()` resolves when the peer has decoded the message, providing backpressure;
+messages are delivered in order in each direction. `next()` and `send()` wait
+asynchronously, so an idle channel does not block the event loop. They use
+bounded `Atomics.waitAsync` waits by default. Close both ends with
+`await channel.shutdown()` to stop waits and release the local mapping where
+the runtime supports explicit release; otherwise it is reclaimed with the
+channel by the runtime. A pending send rejects if the channel closes before
+receipt.
+The creator is responsible for unlinking a named mapping when it is no longer
+needed, using `getDefaultProcessSharedBufferPrimitives().unlinkSharedMemory`.
+The per-direction payload arena defaults to 256 KiB and can be changed with
+`payloadBytes` (a multiple of 64); the worker codec limits a dynamic payload to
+one eighth of that arena. Await promise values before sending. As with the worker
+protocol, payloads must be supported by Knitting's codec and process-shared
+buffers still need a valid descriptor or name in the receiving process.
+
+A peer can opt into automatic cleanup when the creator ends the session:
+
+```ts
+// Peer: start watching without blocking your receive loop.
+const stopped = peer.shutdownOnSignal();
+
+// Creator: publishes the shutdown signal and closes its endpoint.
+await channel.shutdownOnSignal();
+
+// Peer: resolves after the signal is observed and the peer has shut down.
+await stopped;
+```
+
+`shutdownOnSignal()` closes the creator and publishes the shutdown signal. On
+the peer, it polls the creator's shared shutdown word, even when no receive is
+pending. The creator’s `shutdown()` publishes the same signal. The peer's
+pending receives finish and unreceived sends reject. It does not terminate a process or unlink the mapping.
+If a creator crashes without publishing shutdown, the peer needs its own
+process-liveness or timeout policy.
+
+
+Asynchronous Atomics waits are the default. To use timer polling instead,
+configure each endpoint:
+
+```ts
+const channel = KnitChannel.create({ waitStrategy: "poll" });
+const peer = KnitChannel.connect(channel.toMetadata(), {
+  waitStrategy: "poll",
+});
+```
+
+The default waits on the publication and acknowledgement words and notifies
+their waiters. It uses a bounded wait and falls back to polling when the runtime or
+buffer does not support `Atomics.waitAsync`. On independently mapped process
+buffers, `Atomics.notify` may not wake the other mapping's waiter; the bounded
+wait preserves progress, but can make it as slow as polling. In particular, the
+fast result measured when both endpoints use the same SAB object does not imply
+that independently mapped processes share its wakeups. See the
+[measurements](bench/reports/knit-channel.md).
+
+
+For dedicated processes or threads, `sendSync()` and `nextSync()` busy-wait on
+the shared protocol. Both endpoints may use these methods:
+
+```ts
+// Creator, while the peer is running in a different process or thread:
+channel.sendSync(square, 4, { timeoutMs: 1000 });
+const response = channel.nextSync({ timeoutMs: 1000 });
+
+// Peer:
+for (;;) {
+  const message = peer.nextSync();
+  if (message.done) break;
+  peer.sendSync(message.value.id, message.value.value, { timeoutMs: 1000 });
+}
+```
+
+These methods block their calling thread and can use a full CPU core. The peer
+must make progress on another process or thread; placing both endpoints on the
+same event loop can deadlock. A receive timeout throws without closing the
+channel. A send timeout closes the local endpoint because its published message
+may still be in flight. An asynchronous send or receive already queued on the
+same endpoint prevents a synchronous operation in that direction. Timeouts are
+optional; without one, a wait can spin indefinitely if its peer disappears.

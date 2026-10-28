@@ -242,3 +242,88 @@ machine quiet, inspect raw samples, and increase repetitions before treating a
 small difference as meaningful. Use `--help` for options, including `--output`
 (which must name a new directory) and `--skip-build` (requires an already current
 JavaScript **and native** build).
+
+## KnitChannel cross-process echo
+
+`channel.ts` compares an echo between two processes using a named KnitChannel
+mapping, a loopback TCP socket with `TCP_NODELAY`, or a Unix stream socket. By
+default the host keeps one round trip in flight, validates every returned byte,
+and records batch latency and host CPU. `KC_BATCH=100` submits 100 separate
+echoes; `KC_BATCH_STYLE=packed` instead sends 100 logical items as one byte
+buffer. `round_trips_per_sec` counts actual echoes, while
+`logical_items_per_sec` counts the items in those echoes. Channel timings
+include `send()`'s receive acknowledgement; TCP timings include the echo, with
+no separate acknowledgement API. This is a
+latency-oriented end-to-end comparison, not a saturated throughput, syscall, or
+codec benchmark. The channel peer exits when the creator shuts down. Neither setup nor cleanup is timed.
+
+```sh
+KC_TRANSPORT=channel KC_BYTES=8 KC_WARMUP=50 KC_SAMPLES=250 \
+  node --no-warnings --experimental-transform-types bench/channel.ts
+KC_TRANSPORT=tcp KC_BYTES=8 KC_WARMUP=50 KC_SAMPLES=250 \
+  node --no-warnings --experimental-transform-types bench/channel.ts
+```
+
+Compare the one-worker pool with
+`node --no-warnings --experimental-transform-types bench/channel-pool.ts`; it
+uses the same environment variables.
+
+Use `KC_BYTES` from 1 to 32768; the packed buffer is limited to 32768 bytes.
+For TCP and Unix streams, `KC_INFLIGHT` limits outstanding fixed-size records
+(default: the batch size). TCP and Unix are streams, so the harness reconstructs
+records by byte count rather than treating socket chunks as messages. The
+harness also runs with `bun run` and `deno run -A --no-check`. Each transport creates a separate peer process; TCP
+needs permission to bind loopback. Run benchmarks sequentially and alternate
+transport order. See [the initial measurements](reports/knit-channel.md) for
+results and limits.
+
+`KC_WAIT=atomics` (the default) enables bounded `Atomics.waitAsync` waits on
+both channel endpoints; `KC_WAIT=poll` selects timer polling. For the same-SAB
+diagnostic, run
+`KC_WAIT=atomics node --no-warnings --experimental-transform-types bench/channel-same-buffer.ts`.
+That harness constructs two endpoints in one process using the exact same SAB
+object; it is not a process-worker benchmark.
+
+`KC_SYNC=1` uses `sendSync()` and `nextSync()` on both endpoints. The peer
+busy-waits in a separate process; the host performs each echo synchronously.
+With `KC_BATCH=100` it performs 100 sequential echoes per timed batch, whereas
+the pool harness submits 100 concurrent tasks. On Linux, `peer_cpu_ms` samples
+`/proc/<pid>/schedstat` during the timed interval; `host_cpu_ms` is whole host
+process CPU. Spinning can occupy full cores, including while no work arrives.
+
+```sh
+KC_SYNC=1 KC_BYTES=8 KC_SAMPLES=10000 KC_WARMUP=2000 \
+  node --no-warnings --experimental-transform-types bench/channel.ts
+KC_SYNC=1 KC_BATCH=100 KC_SAMPLES=100 KC_WARMUP=20 \
+  node --no-warnings --experimental-transform-types bench/channel.ts
+```
+
+`websocket.ts` compares the Node `ws` package over loopback with binary messages
+and compression disabled. It uses the same `KC_BYTES`, `KC_BATCH`,
+`KC_BATCH_STYLE`, `KC_INFLIGHT`, `KC_SAMPLES` and `KC_WARMUP` settings. Install
+`ws` separately to run it; it is not a project dependency. The recorded runs used
+`ws` 8.11.0 with no optional native extensions. If `ws` is not already
+installed, it can be installed outside the repository for this benchmark:
+
+```sh
+npm install --prefix /tmp/knit-bench-deps --no-save --no-package-lock ws@8.11.0
+NODE_PATH=/tmp/knit-bench-deps/node_modules KC_BYTES=8 KC_SAMPLES=8000 KC_WARMUP=1000 \
+  node --no-warnings --experimental-transform-types bench/websocket.ts
+
+# If your system provides ws:
+NODE_PATH=/usr/share/nodejs KC_BYTES=8 KC_SAMPLES=8000 KC_WARMUP=1000 \
+  node --no-warnings --experimental-transform-types bench/websocket.ts
+
+KC_TRANSPORT=unix KC_BYTES=8 KC_SAMPLES=8000 KC_WARMUP=1000 \
+  node --no-warnings --experimental-transform-types bench/channel.ts
+```
+
+The [local alternatives report](reports/channel-alternatives-2026-10-28.md)
+records the machine, WebSocket implementation, workload, CPU and raw results.
+
+`KC_VALUE=number` sends and validates an increasing JavaScript number instead
+of a byte buffer. `KC_PEER_CPU` uses `taskset` to pin the peer on Linux; pin the
+host independently and use a different allowed CPU. `bench/channel-number-compare.sh`
+reconstructs the recorded baseline and alternates it with the current code; see
+the [numeric channel report](reports/channel-number-2026-10-28.md) for commands,
+tracing details, and raw results.

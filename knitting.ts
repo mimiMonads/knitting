@@ -37,3 +37,15 @@ export type {
   CompiledWorkerOptions,
   CompiledWorkerSource,
 } from "./src/types.ts";
+
+export { KnitChannel } from "./src/channel/knit-channel.ts";
+export type {
+  KnitChannelConnectOptions,
+  KnitChannelCreateOptions,
+  KnitChannelFunctions,
+  KnitChannelMessage,
+  KnitChannelMetadata,
+  KnitChannelProxy,
+  KnitChannelSyncOptions,
+  KnitChannelWaitStrategy,
+} from "./src/channel/knit-channel.ts";

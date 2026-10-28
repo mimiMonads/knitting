@@ -1,0 +1,174 @@
+--- a/src/channel/knit-channel.ts
++++ b/src/channel/knit-channel.ts
+@@ -138,12 +138,6 @@
+   #pendingReceives = 0;
+   #syncSending = false;
+   #syncEncodingPending = false;
+-  #syncTask?: ReturnType<typeof makeTask>;
+-  #announcedAsync = false;
+-  readonly #syncEncodingSettled = (task: ReturnType<typeof makeTask>) => {
+-    task.value = null;
+-    this.#syncEncodingPending = false;
+-  };
+ 
+   private constructor(
+     buffer: ProcessSharedBuffer,
+@@ -303,25 +297,6 @@
+     };
+   }
+ 
+-  // Keep this bit set after an endpoint first uses Atomics-based async waits.
+-  // A peer may skip notifications until then: if it publishes before this
+-  // store, waitAsync observes the changed word and does not sleep.
+-  #announceAsync(): void {
+-    if (
+-      !this.#closed && !this.#announcedAsync && this.#useAtomics &&
+-      this.#control.buffer instanceof SharedArrayBuffer
+-    ) {
+-      Atomics.or(this.#control, 3, 1 << this.#side);
+-      this.#announcedAsync = true;
+-    }
+-  }
+-
+-  #notifyPeer(word: Int32Array): void {
+-    if ((Atomics.load(this.#control, 3) & (1 << (1 - this.#side))) !== 0) {
+-      notify(word);
+-    }
+-  }
+-
+   #functionId(target: number | string | F[keyof F]): number {
+     let id: number;
+     if (typeof target === "number") id = target;
+@@ -348,7 +323,6 @@
+     } catch (error) {
+       return Promise.reject(error);
+     }
+-    this.#announceAsync();
+     const send = async () => {
+       if (this.#closed || Atomics.load(this.#control, 1 - this.#side)) {
+         throw new Error("channel is closed");
+@@ -373,7 +347,7 @@
+           `channel could not encode payload: ${String(task.value)}`,
+         );
+       }
+-      this.#notifyPeer(this.#outgoing.hostBits);
++      notify(this.#outgoing.hostBits);
+       // Keep transport resources alive until the peer has decoded the frame.
+       while (true) {
+         const acknowledged = Atomics.load(this.#outgoing.workerBits, 0);
+@@ -416,34 +390,30 @@
+     }
+     this.#syncSending = true;
+     try {
+-      const task = this.#syncTask ??= makeTask();
+-      task.fill(0);
++      const task = makeTask();
+       task[TaskIndex.FunctionID] = id;
+       task.value = value;
+       // Encoder errors may settle on a microtask. Prevent a subsequent send from
+       // replacing this callback before that settlement has run.
+-      this.#outgoing.setPromiseHandler(this.#syncEncodingSettled);
++      this.#outgoing.setPromiseHandler(() => {
++        this.#syncEncodingPending = false;
++      });
+       if (!this.#outgoing.encode(task)) {
+         this.#syncEncodingPending = isPromisePayloadPending(task);
+-        runTaskFinalizers(task);
+-        if (!this.#syncEncodingPending) task.value = null;
+         throw new TypeError("channel could not encode synchronous payload");
+       }
+-      this.#notifyPeer(this.#outgoing.hostBits);
+-      // This endpoint is the only producer, so the publication word cannot
+-      // change until this synchronous send returns. Poll only the peer's ack.
+-      const published = Atomics.load(this.#outgoing.hostBits, 0);
++      notify(this.#outgoing.hostBits);
+       let spins = 0;
+-      while (published !== Atomics.load(this.#outgoing.workerBits, 0)) {
++      while (
++        Atomics.load(this.#outgoing.hostBits, 0) !==
++          Atomics.load(this.#outgoing.workerBits, 0)
++      ) {
+         if ((spins++ & 255) === 0) {
+           if (Atomics.load(this.#control, 1 - this.#side)) {
+             this.close();
+             throw new Error("channel closed before message was received");
+           }
+-          if (
+-            deadline !== Number.POSITIVE_INFINITY &&
+-            performance.now() >= deadline
+-          ) {
++          if (performance.now() >= deadline) {
+             this.close();
+             throw new Error(
+               "channel send timed out before message was received",
+@@ -452,27 +422,22 @@
+         }
+       }
+       runTaskFinalizers(task);
+-      task.value = null;
+     } finally {
+       this.#syncSending = false;
+     }
+   }
+ 
+   next(): Promise<IteratorResult<KnitChannelMessage<F>>> {
+-    this.#announceAsync();
+     const receive = async (): Promise<
+       IteratorResult<KnitChannelMessage<F>>
+     > => {
+       while (!this.#closed) {
+         const published = Atomics.load(this.#incoming.hostBits, 0);
+         if (this.#incoming.decode()) {
+-          this.#notifyPeer(this.#incoming.workerBits);
++          notify(this.#incoming.workerBits);
+           const task = this.#incoming.resolved.shift()!;
+           const id = task[TaskIndex.FunctionID] & 0xffff;
+           const name = this.#names[id];
+-          const value = task.value;
+-          task.value = null;
+-          this.#incoming.recyclecList.push(task);
+           return {
+             done: false,
+             value: {
+@@ -481,7 +446,7 @@
+               fn: name === undefined
+                 ? undefined
+                 : this.#functions[name] as F[keyof F],
+-              value,
++              value: task.value,
+             },
+           };
+         }
+@@ -511,13 +476,10 @@
+     let spins = 0;
+     while (!this.#closed) {
+       if (this.#incoming.decode()) {
+-        this.#notifyPeer(this.#incoming.workerBits);
++        notify(this.#incoming.workerBits);
+         const task = this.#incoming.resolved.shift()!;
+         const id = task[TaskIndex.FunctionID] & 0xffff;
+         const name = this.#names[id];
+-        const value = task.value;
+-        task.value = null;
+-        this.#incoming.recyclecList.push(task);
+         return {
+           done: false,
+           value: {
+@@ -526,15 +488,13 @@
+             fn: name === undefined
+               ? undefined
+               : this.#functions[name] as F[keyof F],
+-            value,
++            value: task.value,
+           },
+         };
+       }
+       if ((spins++ & 255) === 0) {
+         if (Atomics.load(this.#control, 1 - this.#side)) break;
+-        if (
+-          deadline !== Number.POSITIVE_INFINITY && performance.now() >= deadline
+-        ) {
++        if (performance.now() >= deadline) {
+           throw new Error("channel receive timed out");
+         }
+       }
