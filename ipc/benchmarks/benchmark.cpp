@@ -2,6 +2,12 @@
 // Benchmarks the actual buffer channel, including allocation and release.
 #include "support.hpp"
 
+#if defined(__GNUC__) || defined(__clang__)
+// Keep the workload, optional loans and RAII cleanup in one optimization scope.
+// With LTO this also reaches the library helpers; full_checksum stays opaque
+// because the runner deliberately compiles its object without LTO.
+__attribute__((flatten))
+#endif
 int main(int argc, char** argv) try {
   check(argc == 7, "usage: benchmark MODE BYTES WINDOW ROUNDS HOST_CPU WORKER_CPU");
   std::string mode = argv[1];

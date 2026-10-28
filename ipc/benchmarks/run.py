@@ -53,6 +53,10 @@ def options():
         "--wide", action="store_true", help="include 64-slot IPC and batches of 64"
     )
     parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument("--ipc-only", action="store_true", help="skip Unix socket reference variants")
+    parser.add_argument("--zig", action="store_true", help="include native Zig IPC port (ZIG selects compiler)")
+    parser.add_argument("--zig-opt", choices=["ReleaseFast", "ReleaseSafe"], default="ReleaseFast")
+    parser.add_argument("--native", action="store_true", help="target the current CPU in every compiler")
     parser.add_argument(
         "--lto", action="store_true", help="enable C++ link-time optimization"
     )
@@ -88,6 +92,8 @@ def prepare(args, cpus, allowed):
         *Path(__file__).parent.glob("*.hpp"),
         *Path(__file__).parent.glob("*.py"),
     ]
+    if args.zig:
+        sources += [p for p in (ROOT / "zig").iterdir() if p.is_file()]
     hashes = {}
     for path in sorted(sources):
         relative = path.relative_to(ROOT)
@@ -97,11 +103,20 @@ def prepare(args, cpus, allowed):
         hashes[str(relative)] = digest(destination)
 
     compiler = shlex.split(os.environ.get("CXX", "g++"))
+    if args.native:
+        compiler.append("-march=native")
+    zig = shlex.split(os.environ.get("ZIG", "zig"))
     binaries = args.output / "binaries"
     binaries.mkdir()
     widths = [32, 64] if args.wide else [32]
     commands, variants = [], []
     with (args.output / "build.log").open("w") as log:
+        # One identical byte-reading routine for both languages. Keep this object
+        # outside LTO so neither compiler can specialize or remove payload work.
+        checksum = binaries / "checksum.o"
+        command = [*compiler, *FLAGS, "-c", str(source / "benchmarks/checksum.cpp"), "-o", str(checksum)]
+        commands.append(command)
+        subprocess.run(command, stdout=log, stderr=log, check=True)
         for width in widths:
             binary = binaries / f"ipc{width}"
             command = [
@@ -113,7 +128,7 @@ def prepare(args, cpus, allowed):
                 str(source),
                 *[str(source / name) for name in CORE],
                 str(source / "benchmarks/benchmark.cpp"),
-                str(source / "benchmarks/checksum.cpp"),
+                str(checksum),
                 "-o",
                 str(binary),
             ]
@@ -126,10 +141,23 @@ def prepare(args, cpus, allowed):
                         f"ipc{width}-{strategy}", str(binary), f"ipc-{strategy}", width
                     )
                 )
-        for strategy in ["copy", "direct"]:
-            variants.append(
-                Variant(f"uds-{strategy}", str(binaries / "ipc32"), f"uds-{strategy}", 32)
-            )
+        if args.zig:
+            for width in widths:
+                binary = binaries / f"zig{width}"
+                command = [*zig, "build-exe", str(source / f"zig/benchmark{width}.zig"),
+                           str(checksum), "-lc", "-O", args.zig_opt, "-fllvm", "-flto",
+                           "-mcpu=native" if args.native else "-mcpu=baseline",
+                           f"-femit-bin={binary}", "--cache-dir", str(args.output / "zig-cache"),
+                           "--global-cache-dir", str(args.output / "zig-global-cache")]
+                commands.append(command)
+                subprocess.run(command, stdout=log, stderr=log, check=True)
+                for strategy in ["copy", "direct"]:
+                    variants.append(Variant(f"zig{width}-{strategy}", str(binary), f"ipc-{strategy}", width))
+        if not args.ipc_only:
+            for strategy in ["copy", "direct"]:
+                variants.append(
+                    Variant(f"uds-{strategy}", str(binaries / "ipc32"), f"uds-{strategy}", 32)
+                )
 
     metadata = {
         "schema_version": 1,
@@ -139,6 +167,7 @@ def prepare(args, cpus, allowed):
         "cpus": cpus,
         "allowed_cpus": allowed,
         "compiler": version([*compiler, "--version"]),
+        "zig": version([*zig, "version"]) if args.zig else None,
         "build_commands": commands,
         "source_sha256": hashes,
         "binary_sha256": {p.name: digest(p) for p in binaries.iterdir()},
@@ -203,7 +232,7 @@ def measure(args, cpus, variants):
         prefix.with_suffix(".json").write_text(json.dumps(record, indent=2) + "\n")
         return row
 
-    sizes = [64, 512, 513, 4096, 1048576]
+    sizes = [8, 64, 512, 513, 4096, 1048576]
     cases = [
         (size, window)
         for size in sizes

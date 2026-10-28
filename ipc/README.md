@@ -34,7 +34,17 @@ make -C ipc QUEUE_SLOTS=64 BUILD=build/64
 ```
 
 For hot-path optimization, compile both the library and caller with `-O3 -flto`.
-This lets the compiler inline across the library boundary.
+This lets the compiler inline across the library boundary. Scalar `try_receive()`
+is defined in the header with GCC/Clang `always_inline`, so polling does not
+depend on an LTO inlining decision. It requires rebuilding callers.
+
+For a small, frequently executed caller function, GCC/Clang's
+`__attribute__((flatten))` can additionally inline the loan and `std::optional`
+cleanup chain. The benchmark applies this hint to its workload function. In the
+measured small direct-send workload, adding this hint to the LTO build more than
+doubled throughput; see the [comparison](zig/BENCHMARKS.md). This is a
+caller optimization hint, with workload-dependent results and increased code
+size; it does not change the library's ownership or publication rules.
 
 ## Buffer ownership
 
@@ -113,3 +123,10 @@ or work stealing. It is not included in the npm package.
 
 [Benchmark commands and methods](benchmarks/README.md) cover the basic Unix
 domain socket comparison.
+
+A [standalone Zig port](zig/README.md) supports the same shared-memory ABI and
+channel operations. C++ and Zig peers can communicate directly when they use the
+same queue width. See [capability and ownership differences](zig/README.md#compatibility-with-c)
+and [benchmark results](zig/BENCHMARKS.md).
+
+Use `--zig --wide --lto` with the benchmark runner to compare both implementations.
