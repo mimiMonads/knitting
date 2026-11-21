@@ -8,6 +8,7 @@ results/
 
 # Local raw benchmark captures and generated summaries
 /bench/data/
+/bench/reports/
 
 log/
 

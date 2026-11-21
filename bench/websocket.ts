@@ -3,6 +3,10 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import {
+  makeChannelObject,
+  validateChannelObject,
+} from "./util/channel-object.ts";
 
 const require = createRequire(import.meta.url);
 let wsModule: any;
@@ -25,11 +29,15 @@ const positive = (name: string, fallback: number, max: number): number => {
 };
 const samples = positive("KC_SAMPLES", 100, 100000);
 const warmup = positive("KC_WARMUP", 20, 100000);
-const bytes = positive("KC_BYTES", 8, 32768);
+const valueKind = process.env.KC_VALUE ?? "bytes";
+const bytes = positive("KC_BYTES", valueKind === "object" ? 128 : 8, 32768);
 const batch = positive("KC_BATCH", 1, 1000);
 const style = process.env.KC_BATCH_STYLE ?? "messages";
 if (style !== "messages" && style !== "packed") {
   throw new Error("KC_BATCH_STYLE must be messages or packed");
+}
+if (valueKind === "object" && style !== "messages") {
+  throw new Error("object payloads require messages batch style");
 }
 const wireBytes = style === "packed" ? bytes * batch : bytes;
 if (wireBytes > 32768) {
@@ -38,6 +46,22 @@ if (wireBytes > 32768) {
 const frames = style === "packed" ? 1 : batch;
 const inFlight = Math.min(frames, positive("KC_INFLIGHT", frames, 1000));
 const payload = new Uint8Array(wireBytes).fill(42);
+if (valueKind !== "bytes" && valueKind !== "string" && valueKind !== "object") {
+  throw new Error("KC_VALUE must be bytes, string or object");
+}
+const textKind = process.env.KC_TEXT ?? "ascii";
+if (textKind !== "ascii" && textKind !== "unicode") {
+  throw new Error("KC_TEXT must be ascii or unicode");
+}
+if (valueKind === "string" && textKind === "unicode" && wireBytes % 2 !== 0) {
+  throw new Error("unicode strings require an even byte count");
+}
+const textPayload = textKind === "unicode"
+  ? "é".repeat(wireBytes / 2)
+  : "a".repeat(wireBytes);
+const objectPayload = valueKind === "object"
+  ? makeChannelObject(wireBytes)
+  : undefined;
 const server = new wsModule.WebSocketServer({
   host: "127.0.0.1",
   port: 0,
@@ -115,7 +139,14 @@ try {
       const pump = () => {
         try {
           while (issued < frames && issued - received < inFlight) {
-            socket.send(payload, { binary: true });
+            socket.send(
+              valueKind === "object"
+                ? JSON.stringify(objectPayload)
+                : valueKind === "string"
+                ? textPayload
+                : payload,
+              { binary: valueKind === "bytes" },
+            );
             issued++;
           }
         } catch (error) {
@@ -124,9 +155,30 @@ try {
         }
       };
       const onMessage = (data: Uint8Array, binary: boolean) => {
-        if (
-          !binary || !(data instanceof Uint8Array) ||
-          data.length !== wireBytes || data.some((byte: number) => byte !== 42)
+        if (valueKind === "object") {
+          try {
+            if (binary) throw new Error("invalid object frame type");
+            validateChannelObject(
+              JSON.parse(
+                Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+                  .toString("utf8"),
+              ),
+              objectPayload,
+            );
+          } catch (error) {
+            cleanup();
+            reject(error);
+            return;
+          }
+        } else if (
+          valueKind === "string"
+            ? binary ||
+              Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+                  .toString("utf8") !== textPayload
+            : (
+              !binary || !(data instanceof Uint8Array) ||
+              data.length !== wireBytes || Buffer.compare(data, payload) !== 0
+            )
         ) {
           cleanup();
           reject(new Error("invalid WebSocket echo"));
@@ -180,6 +232,12 @@ try {
     runtime_version: process.versions.node,
     topology: "two processes; WebSocket server host and client echo peer",
     compression: false,
+    value_kind: valueKind,
+    byte_validation: valueKind === "bytes" ? "Buffer.compare" : undefined,
+    object_encoding: valueKind === "object"
+      ? "JSON.stringify/parse on each endpoint; decoded and re-encoded by echo peer"
+      : undefined,
+    text_kind: valueKind === "string" ? textKind : undefined,
     batch_size: batch,
     batch_style: style,
     max_in_flight: inFlight,

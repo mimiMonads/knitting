@@ -27,8 +27,11 @@ export type RegisterMalloc = ReturnType<typeof register>;
 export const register = (
   {
     lockSector,
+    maxByteLength = Number.POSITIVE_INFINITY,
   }: {
     lockSector?: SharedBufferSource;
+    /** Arena extent; reaching it is backpressure until a region is released. */
+    maxByteLength?: number;
   },
 ) => {
   const lockRegion = toSharedBufferRegion(
@@ -167,6 +170,8 @@ export const register = (
       previousEnd = (start + (size64bit[value & SLOT_MASK] >>> 0)) >>> 0;
     }
 
+    if (previousEnd + size > maxByteLength) return -1;
+
     for (let at = tableLength; at > insertAt; at--) {
       startAndIndex[at] = startAndIndex[at - 1]!;
     }
@@ -187,8 +192,7 @@ export const register = (
     findAndInsert(((payloadLen | 0) + 63) & ~63);
 
   /** Byte offset of a region reserved by `allocRegion` or `allocTask`. */
-  const regionStart = (slot: number): number =>
-    startBySlot[slot & SLOT_MASK]!;
+  const regionStart = (slot: number): number => startBySlot[slot & SLOT_MASK]!;
 
   const allocTask = (task: Task) => {
     const slot = findAndInsert(((task[TaskIndex.PayloadLen] | 0) + 63) & ~63);

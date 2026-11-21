@@ -7,13 +7,16 @@ import { createServer, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 import { KnitChannel } from "../src/channel/knit-channel.ts";
 import { getDefaultProcessSharedBufferPrimitives } from "../src/connections/process-shared-buffer.ts";
+import {
+  makeChannelObject,
+  validateChannelObject,
+} from "./util/channel-object.ts";
 
 const mode = process.env.KC_TRANSPORT ?? "channel";
-const waitStrategy = process.env.KC_WAIT ?? "atomics";
 const sync = process.env.KC_SYNC === "1";
-if (waitStrategy !== "poll" && waitStrategy !== "atomics") {
-  throw new Error("KC_WAIT must be poll or atomics");
-}
+const ipcDoorbell = mode === "channel" && !sync &&
+  process.env.KC_DOORBELL !== "0";
+const ignoreNotificationError = () => {};
 if (sync && mode !== "channel") {
   throw new Error("KC_SYNC=1 requires channel transport");
 }
@@ -32,21 +35,41 @@ const integer = (name: string, fallback: number, max: number) => {
 };
 const samples = integer("KC_SAMPLES", 100, 100000);
 const warmup = integer("KC_WARMUP", 20, 100000);
-const bytes = integer("KC_BYTES", 8, 32768);
-const valueKind = process.env.KC_VALUE ?? "bytes";
-if (valueKind !== "bytes" && valueKind !== "number") {
-  throw new Error("KC_VALUE must be bytes or number");
+const idleMs = Number(process.env.KC_IDLE_MS ?? 0);
+if (!Number.isSafeInteger(idleMs) || idleMs < 0 || idleMs > 1000) {
+  throw new RangeError("KC_IDLE_MS must be between 0 and 1000");
 }
-if (valueKind === "number" && mode !== "channel") {
-  throw new Error("number payloads require channel transport");
+const dispatcher = {
+  stallFreeLoops: process.env.KC_STALL_FREE_LOOPS === undefined
+    ? undefined
+    : Number(process.env.KC_STALL_FREE_LOOPS),
+  maxBackoffMs: process.env.KC_MAX_BACKOFF_MS === undefined
+    ? undefined
+    : Number(process.env.KC_MAX_BACKOFF_MS),
+};
+const valueKind = process.env.KC_VALUE ?? "bytes";
+const bytes = integer("KC_BYTES", valueKind === "object" ? 128 : 8, 32768);
+if (
+  valueKind !== "bytes" && valueKind !== "number" && valueKind !== "string" &&
+  valueKind !== "object"
+) {
+  throw new Error("KC_VALUE must be bytes, number, string or object");
+}
+if (valueKind !== "bytes" && mode !== "channel") {
+  throw new Error(
+    "number, string and object payloads require channel transport",
+  );
 }
 const batch = integer("KC_BATCH", 1, 1000);
 const batchStyle = process.env.KC_BATCH_STYLE ?? "messages";
 if (batchStyle !== "messages" && batchStyle !== "packed") {
   throw new Error("KC_BATCH_STYLE must be messages or packed");
 }
-if (valueKind === "number" && batchStyle !== "messages") {
-  throw new Error("number payloads require messages batch style");
+if (
+  (valueKind === "number" || valueKind === "object") &&
+  batchStyle !== "messages"
+) {
+  throw new Error("number and object payloads require messages batch style");
 }
 const wireBytes = batchStyle === "packed" ? bytes * batch : bytes;
 if (wireBytes > 32768) {
@@ -55,6 +78,27 @@ if (wireBytes > 32768) {
 const frames = batchStyle === "packed" ? 1 : batch;
 const streamInFlight = Math.min(frames, integer("KC_INFLIGHT", frames, 1000));
 const payload = new Uint8Array(wireBytes).fill(42);
+const textKind = process.env.KC_TEXT ?? "ascii";
+if (textKind !== "ascii" && textKind !== "unicode") {
+  throw new Error("KC_TEXT must be ascii or unicode");
+}
+if (valueKind === "string" && textKind === "unicode" && wireBytes % 2 !== 0) {
+  throw new Error("unicode strings require an even byte count");
+}
+const textPayload = textKind === "unicode"
+  ? "é".repeat(wireBytes / 2)
+  : "a".repeat(wireBytes);
+const objectPayload = valueKind === "object"
+  ? makeChannelObject(wireBytes)
+  : undefined;
+const nextValue = () =>
+  valueKind === "number"
+    ? nextNumber()
+    : valueKind === "object"
+    ? objectPayload
+    : valueKind === "string"
+    ? textPayload
+    : payload;
 let sequence = 0;
 const nextNumber = () => ++sequence;
 const validateNumber = (result: IteratorResult<any>, expected: number) => {
@@ -86,7 +130,12 @@ if (mode === "channel") {
   }`;
   channel = KnitChannel.create({
     memory: { mode: "create", name },
-    waitStrategy,
+    dispatcher,
+    notifyPeer: ipcDoorbell
+      ? () => {
+        if (child.connected) child.send(0, ignoreNotificationError);
+      }
+      : undefined,
   });
   childArgument = JSON.stringify(channel.toMetadata());
 } else {
@@ -131,8 +180,11 @@ const child = spawn(peerCommand, [
   sync ? "sync-channel" : mode,
   childArgument,
 ], {
-  stdio: ["ignore", "pipe", "pipe"],
+  stdio: ipcDoorbell
+    ? ["ignore", "pipe", "pipe", "ipc"]
+    : ["ignore", "pipe", "pipe"],
 });
+if (ipcDoorbell) child.on("message", () => channel!.wake());
 let stderr = "";
 child.stderr.setEncoding("utf8");
 child.stderr.on("data", (data) => stderr += data);
@@ -168,24 +220,30 @@ try {
   const roundTrip = sync
     ? () => {
       for (let i = 0; i < frames; i++) {
-        const value = valueKind === "number" ? nextNumber() : payload;
+        const value = nextValue();
         channel!.sendSync(1, value, { timeoutMs: 10000 });
         const result = channel!.nextSync({ timeoutMs: 10000 });
-        if (typeof value === "number") validateNumber(result, value);
-        else if (
+        if (valueKind === "object") {
+          if (result.done || result.value.id !== 1) {
+            throw new Error("invalid object echo frame");
+          }
+          validateChannelObject(result.value.value, objectPayload);
+        } else if (typeof value === "number") validateNumber(result, value);
+        else if (typeof value === "string") {
+          if (result.done || result.value.value !== value) {
+            throw new Error("invalid synchronous string echo");
+          }
+        } else if (
           result.done || !(result.value.value instanceof Uint8Array) ||
           result.value.value.length !== wireBytes ||
-          result.value.value.some((byte: number) => byte !== 42)
+          Buffer.compare(result.value.value, payload) !== 0
         ) throw new Error("invalid synchronous channel echo");
       }
     }
     : mode === "channel"
     ? async () => {
-      const values = Array.from({ length: frames }, () =>
-        valueKind === "number" ? nextNumber() : payload);
-      const sends = values.map((value) =>
-        channel!.send(1, value)
-      );
+      const values = Array.from({ length: frames }, nextValue);
+      const sends = values.map((value) => channel!.send(1, value));
       const receives = Array.from({ length: frames }, () => channel!.next());
       const [results] = await Promise.all([
         Promise.all(receives),
@@ -194,11 +252,20 @@ try {
       for (let i = 0; i < results.length; i++) {
         const result = results[i]!;
         const value = values[i]!;
-        if (typeof value === "number") validateNumber(result, value);
-        else if (
+        if (valueKind === "object") {
+          if (result.done || result.value.id !== 1) {
+            throw new Error("invalid object echo frame");
+          }
+          validateChannelObject(result.value.value, objectPayload);
+        } else if (typeof value === "number") validateNumber(result, value);
+        else if (typeof value === "string") {
+          if (result.done || result.value.value !== value) {
+            throw new Error("invalid channel string echo");
+          }
+        } else if (
           result.done || !(result.value.value instanceof Uint8Array) ||
           result.value.value.length !== wireBytes ||
-          result.value.value.some((byte: number) => byte !== 42)
+          Buffer.compare(result.value.value, payload) !== 0
         ) throw new Error("invalid channel echo");
       }
     }
@@ -257,6 +324,7 @@ try {
       });
     };
   for (let i = 0; i < warmup; i++) {
+    if (idleMs) await new Promise((resolve) => setTimeout(resolve, idleMs));
     await Promise.race([roundTrip(), exitedEarly, watchdog]);
   }
   const peerCpu = (): number | undefined => {
@@ -274,6 +342,7 @@ try {
   const start = performance.now();
   const timings: number[] = [];
   for (let i = 0; i < samples; i++) {
+    if (idleMs) await new Promise((resolve) => setTimeout(resolve, idleMs));
     const t = performance.now();
     await Promise.race([roundTrip(), exitedEarly, watchdog]);
     timings.push(performance.now() - t);
@@ -290,8 +359,20 @@ try {
     variant: process.env.KC_VARIANT,
     sync,
     value_kind: valueKind,
+    byte_validation: valueKind === "bytes" ? "Buffer.compare" : undefined,
+    object_encoding: valueKind === "object"
+      ? "JSON codec; decoded and re-encoded by echo peer"
+      : undefined,
+    text_kind: valueKind === "string" ? textKind : undefined,
     peer_cpu_affinity: peerCpuAffinity,
-    wait_strategy: mode === "channel" ? waitStrategy : undefined,
+    wait_strategy: mode === "channel"
+      ? (sync ? "spin" : ipcDoorbell ? "dispatcher-ipc" : "dispatcher-poll")
+      : undefined,
+    echo_mode: mode === "channel" && !sync
+      ? process.env.KC_ECHO_MODE ?? "queued"
+      : undefined,
+    idle_ms_between_batches: idleMs,
+    dispatcher: mode === "channel" && !sync ? dispatcher : undefined,
     runtime: isDeno ? "deno" : isBun ? "bun" : "node",
     runtime_version: isDeno
       ? (globalThis as any).Deno.version.deno
@@ -302,7 +383,11 @@ try {
       ? "two processes; sequential synchronous echoes in batches"
       : "two processes; concurrent echoes in batches",
     batch_size: batch,
-    max_in_flight: mode === "channel" ? (sync ? 1 : frames) : streamInFlight,
+    max_in_flight: mode === "channel" ? undefined : streamInFlight,
+    max_queued_sends: mode === "channel" ? (sync ? 1 : frames) : undefined,
+    max_published_frames_per_direction: mode === "channel"
+      ? (sync ? 1 : 32)
+      : undefined,
     batch_style: batchStyle,
     wire_payload_bytes: wireBytes,
     payload_bytes: bytes,

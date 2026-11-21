@@ -177,13 +177,19 @@ IDs can also be used without a function registry; unknown IDs have no name or
 function. Register the same names on the peer to resolve `fn` there.
 
 `send()` resolves when the peer has decoded the message, providing backpressure;
-messages are delivered in order in each direction. `next()` and `send()` wait
-asynchronously, so an idle channel does not block the event loop. They use
-bounded `Atomics.waitAsync` waits by default. Close both ends with
+messages are delivered in order in each direction. Each direction can publish
+up to 32 messages using the original worker codec, while further sends queue
+locally. The channel recycles task shells and drains sends, decoded messages,
+and acknowledgements through the original runtime’s coalesced JavaScript pump.
+`next()` and `send()` wait asynchronously without occupying libuv workers.
+Close both ends with
 `await channel.shutdown()` to stop waits and release the local mapping where
 the runtime supports explicit release; otherwise it is reclaimed with the
 channel by the runtime. A pending send rejects if the channel closes before
 receipt.
+
+`waitAsync()` is an alias for `next()`: it waits for the next message or
+closure without blocking the event loop.
 The creator is responsible for unlinking a named mapping when it is no longer
 needed, using `getDefaultProcessSharedBufferPrimitives().unlinkSharedMemory`.
 The per-direction payload arena defaults to 256 KiB and can be changed with
@@ -206,32 +212,50 @@ await stopped;
 ```
 
 `shutdownOnSignal()` closes the creator and publishes the shutdown signal. On
-the peer, it polls the creator's shared shutdown word, even when no receive is
+the peer, it waits on the creator's shared shutdown word, even when no receive is
 pending. The creator’s `shutdown()` publishes the same signal. The peer's
 pending receives finish and unreceived sends reject. It does not terminate a process or unlink the mapping.
 If a creator crashes without publishing shutdown, the peer needs its own
 process-liveness or timeout policy.
 
 
-Asynchronous Atomics waits are the default. To use timer polling instead,
-configure each endpoint:
+`KnitChannel` currently supports Node.js on Linux and uses the native addon for
+shared-memory mapping. It does not use native async futex waits.
+
+For prompt wakeups after idle, reuse your existing process IPC or MessagePort
+connection as a notification source. Supply `notifyPeer` on each endpoint and
+route the corresponding notification to the receiving endpoint’s `wake()`:
 
 ```ts
-const channel = KnitChannel.create({ waitStrategy: "poll" });
-const peer = KnitChannel.connect(channel.toMetadata(), {
-  waitStrategy: "poll",
+// Host: peerProcess is the child using this channel’s metadata.
+const channel = KnitChannel.create({
+  memory: { mode: "create", name: "/my-knit-channel" },
+  notifyPeer: () => peerProcess.send("knit:wake"),
+});
+peerProcess.on("message", (message) => {
+  if (message === "knit:wake") channel.wake();
+});
+
+// Peer:
+const peer = KnitChannel.connect(metadata, {
+  notifyPeer: () => process.send!("knit:wake"),
+});
+process.on("message", (message) => {
+  if (message === "knit:wake") peer.wake();
 });
 ```
 
-The default waits on the publication and acknowledgement words and notifies
-their waiters. It uses a bounded wait and falls back to polling when the runtime or
-buffer does not support `Atomics.waitAsync`. On independently mapped process
-buffers, `Atomics.notify` may not wake the other mapping's waiter; the bounded
-wait preserves progress, but can make it as slow as polling. In particular, the
-fast result measured when both endpoints use the same SAB object does not imply
-that independently mapped processes share its wakeups. See the
-[measurements](bench/reports/knit-channel.md).
+The notification carries no message payload. Shared atomic gates coalesce rings
+and the receiver checks for publications again after arming to avoid missed
+wakeups. A 1-second watchdog covers lost notifications, as in the original
+process dispatcher. The caller owns the IPC connection and its listener cleanup;
+use a distinct notification tag per channel when sharing one connection.
 
+Without notification hooks, the channel uses the original dispatcher’s polling
+and backoff pattern. `dispatcher.stallFreeLoops` defaults to 128 and
+`dispatcher.maxBackoffMs` to 10. This fallback yields to other JavaScript work,
+but an echo after idle can pay backoff on both endpoints. Use the notification
+hooks for latency-sensitive workloads.
 
 For dedicated processes or threads, `sendSync()` and `nextSync()` busy-wait on
 the shared protocol. Both endpoints may use these methods:

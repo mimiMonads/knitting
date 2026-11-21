@@ -4,8 +4,23 @@ import { KnitChannel } from "../../src/channel/knit-channel.ts";
 
 const [mode, arg] = process.argv.slice(2);
 if (mode === "channel" || mode === "sync-channel") {
-  const waitStrategy = process.env.KC_WAIT === "poll" ? "poll" : "atomics";
-  const channel = KnitChannel.connect(arg!, { waitStrategy });
+  const ignoreNotificationError = () => {};
+  const channel = KnitChannel.connect(arg!, {
+    notifyPeer: process.send
+      ? () => {
+        if (process.connected) process.send!(0, ignoreNotificationError);
+      }
+      : undefined,
+    dispatcher: {
+      stallFreeLoops: process.env.KC_STALL_FREE_LOOPS === undefined
+        ? undefined
+        : Number(process.env.KC_STALL_FREE_LOOPS),
+      maxBackoffMs: process.env.KC_MAX_BACKOFF_MS === undefined
+        ? undefined
+        : Number(process.env.KC_MAX_BACKOFF_MS),
+    },
+  });
+  if (process.send) process.on("message", () => channel.wake());
   if (mode === "sync-channel") {
     try {
       writeSync(1, "READY\n");
@@ -20,11 +35,22 @@ if (mode === "channel" || mode === "sync-channel") {
       await channel.shutdown();
     }
   } else {
+    const echoMode = process.env.KC_ECHO_MODE ?? "queued";
+    if (echoMode !== "queued" && echoMode !== "serial") {
+      throw new Error("KC_ECHO_MODE must be queued or serial");
+    }
+    let sendError: unknown;
+    const onSendError = (error: unknown) => {
+      sendError = error;
+    };
     const signalled = channel.shutdownOnSignal();
     try {
-      process.stdout.write("READY\n");
+      writeSync(1, "READY\n");
       for await (const message of channel) {
-        await channel.send(message.id, message.value);
+        if (sendError !== undefined) throw sendError;
+        const sent = channel.send(message.id, message.value);
+        if (echoMode === "serial") await sent;
+        else void sent.catch(onSendError);
       }
     } catch (error) {
       // Closing the creator can interrupt an echo that was already in flight.
@@ -36,6 +62,15 @@ if (mode === "channel" || mode === "sync-channel") {
     } finally {
       await channel.shutdown();
       await signalled;
+      if (process.connected) process.disconnect();
+      if (
+        sendError !== undefined &&
+        !/^Error: channel (is closed|closed before message was received)$/.test(
+          String(sendError),
+        )
+      ) {
+        throw sendError;
+      }
     }
   }
 } else if (mode === "tcp" || mode === "unix") {

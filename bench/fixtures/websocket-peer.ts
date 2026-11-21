@@ -10,7 +10,19 @@ socket.on("open", () => {
 });
 socket.on(
   "message",
-  (data: Uint8Array, binary: boolean) => socket.send(data, { binary }),
+  (data: Uint8Array, binary: boolean) => {
+    if (binary) socket.send(data, { binary });
+    else {
+      const text = Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        .toString("utf8");
+      socket.send(
+        process.env.KC_VALUE === "object"
+          ? JSON.stringify(JSON.parse(text))
+          : text,
+        { binary: false },
+      );
+    }
+  },
 );
 await new Promise<void>((resolve, reject) => {
   socket.on("close", () => resolve());

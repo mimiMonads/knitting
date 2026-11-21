@@ -19,22 +19,6 @@ const channel = KnitChannel.connect(workerData.metadata, {
     },
   },
 });
-let woken = 0;
-const originalWaitAsync = Atomics.waitAsync;
-if (workerData.mode === "async") {
-  Atomics.waitAsync =
-    ((array: Int32Array, index: number, expected: number, timeout?: number) => {
-      const result = originalWaitAsync(array, index, expected, timeout);
-      if (!result.async) return result;
-      return {
-        async: true,
-        value: Promise.resolve(result.value).then((status) => {
-          if (status === "ok") woken++;
-          return status;
-        }),
-      };
-    }) as typeof Atomics.waitAsync;
-}
 port.postMessage({ type: "ready" });
 try {
   if (workerData.mode === "sync") {
@@ -49,11 +33,10 @@ try {
     let count = 0;
     for await (const message of channel) {
       await channel.send(message.id, message.value);
-      if (++count === 20) port.postMessage({ type: "stats", woken });
+      if (++count === 20) port.postMessage({ type: "stats" });
     }
   }
 } finally {
-  Atomics.waitAsync = originalWaitAsync;
   await channel.shutdown();
   port.close();
 }

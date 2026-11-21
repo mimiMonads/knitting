@@ -2,26 +2,40 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createPool, isMain, task } from "../knitting.ts";
+import {
+  makeChannelObject,
+  validateChannelObject,
+} from "./util/channel-object.ts";
 
-export const echo = task<number | Uint8Array, number | Uint8Array>({ f: (value) => value });
+export const echo = task<unknown, unknown>({ f: (value) => value });
 export const workerPid = task<number, number>({ f: () => process.pid });
 
 if (isMain) {
   const samples = Number(process.env.KC_SAMPLES ?? 250);
   const warmup = Number(process.env.KC_WARMUP ?? 50);
-  const bytes = Number(process.env.KC_BYTES ?? 8);
+  const valueKind = process.env.KC_VALUE ?? "bytes";
+  const bytes = Number(
+    process.env.KC_BYTES ?? (valueKind === "object" ? 128 : 8),
+  );
   const batch = Number(process.env.KC_BATCH ?? 1);
   const batchStyle = process.env.KC_BATCH_STYLE ?? "messages";
-  const valueKind = process.env.KC_VALUE ?? "bytes";
+  const workerRuntime = process.env.KC_POOL_RUNTIME ?? "process";
+  if (workerRuntime !== "process" && workerRuntime !== "thread") {
+    throw new Error("KC_POOL_RUNTIME must be process or thread");
+  }
+  const nativeDoorbell = process.env.KC_NATIVE_DOORBELL === "1";
   const peerAffinity = process.env.KC_PEER_CPU;
   if (batchStyle !== "messages" && batchStyle !== "packed") {
     throw new Error("KC_BATCH_STYLE must be messages or packed");
   }
-  if (valueKind !== "bytes" && valueKind !== "number") {
-    throw new Error("KC_VALUE must be bytes or number");
+  if (!["bytes", "number", "string", "object"].includes(valueKind)) {
+    throw new Error("KC_VALUE must be bytes, number, string or object");
   }
-  if (valueKind === "number" && batchStyle === "packed") {
-    throw new Error("numeric echoes cannot use packed batches");
+  if (
+    (valueKind === "number" || valueKind === "object") &&
+    batchStyle === "packed"
+  ) {
+    throw new Error("numeric and object echoes cannot use packed batches");
   }
   if (
     ![samples, warmup, bytes, batch].every((n) =>
@@ -33,30 +47,67 @@ if (isMain) {
     );
   }
   const wireBytes = batchStyle === "packed" ? bytes * batch : bytes;
-  if (wireBytes > 32768) throw new RangeError("packed payload exceeds 32768 bytes");
+  if (wireBytes > 32768) {
+    throw new RangeError("packed payload exceeds 32768 bytes");
+  }
   const frames = batchStyle === "packed" ? 1 : batch;
   const concurrency = Number(process.env.KC_CONCURRENCY ?? frames);
   if (concurrency !== 1 && concurrency !== frames) {
-    throw new RangeError("KC_CONCURRENCY must be 1 or the number of frames in a batch");
+    throw new RangeError(
+      "KC_CONCURRENCY must be 1 or the number of frames in a batch",
+    );
   }
   if (peerAffinity !== undefined && !/^\d+$/.test(peerAffinity)) {
     throw new Error("KC_PEER_CPU must be a CPU number");
   }
+  if (peerAffinity !== undefined && workerRuntime !== "process") {
+    throw new Error("KC_PEER_CPU is only supported for process workers");
+  }
   const payload = new Uint8Array(wireBytes).fill(42);
+  const textKind = process.env.KC_TEXT ?? "ascii";
+  if (textKind !== "ascii" && textKind !== "unicode") {
+    throw new Error("KC_TEXT must be ascii or unicode");
+  }
+  if (valueKind === "string" && textKind === "unicode" && wireBytes % 2 !== 0) {
+    throw new Error("unicode strings require an even byte count");
+  }
+  const textPayload = textKind === "unicode"
+    ? "é".repeat(wireBytes / 2)
+    : "a".repeat(wireBytes);
+  const objectPayload = valueKind === "object"
+    ? makeChannelObject(wireBytes)
+    : undefined;
   let sequence = 0;
-  const nextValue = () => valueKind === "number" ? ++sequence : payload;
-  const validate = (value: number | Uint8Array, expected: number | Uint8Array) => {
-    if (typeof expected === "number") {
-      if (!Object.is(value, expected)) throw new Error("invalid numeric pool echo");
+  const nextValue = () =>
+    valueKind === "number"
+      ? ++sequence
+      : valueKind === "string"
+      ? textPayload
+      : valueKind === "object"
+      ? objectPayload
+      : payload;
+  const validate = (value: unknown, expected: unknown) => {
+    if (valueKind === "object") validateChannelObject(value, objectPayload);
+    else if (typeof expected === "string") {
+      if (value !== expected) throw new Error("invalid string pool echo");
+    } else if (typeof expected === "number") {
+      if (!Object.is(value, expected)) {
+        throw new Error("invalid numeric pool echo");
+      }
     } else if (
       !(value instanceof Uint8Array) || value.length !== wireBytes ||
-      value.some((byte) => byte !== 42)
+      Buffer.compare(value, payload) !== 0
     ) throw new Error("invalid pool echo");
   };
   const pool = createPool({
     threads: 1,
-    host: { doorbell: true },
-    worker: { runtime: "process", processRuntime: "node" },
+    host: { slots: 32, doorbell: true, nativeDoorbell },
+    payload: {
+      mode: "fixed",
+      payloadInitialBytes: 256 * 1024,
+      payloadMaxByteLength: 256 * 1024,
+    },
+    worker: { runtime: workerRuntime, processRuntime: "node" },
   })({ echo, workerPid });
   const roundTrip = async () => {
     if (concurrency === 1) {
@@ -66,8 +117,12 @@ if (isMain) {
       }
     } else {
       const expected = Array.from({ length: frames }, nextValue);
-      const values = await Promise.all(expected.map((value) => pool.call.echo(value)));
-      for (let i = 0; i < values.length; i++) validate(values[i]!, expected[i]!);
+      const values = await Promise.all(
+        expected.map((value) => pool.call.echo(value)),
+      );
+      for (let i = 0; i < values.length; i++) {
+        validate(values[i]!, expected[i]!);
+      }
     }
   };
   // Match the per-sample watchdog race in bench/channel.ts.
@@ -80,16 +135,29 @@ if (isMain) {
   try {
     const pid = await pool.call.workerPid(0);
     if (peerAffinity !== undefined) {
-      const result = spawnSync("taskset", ["-pc", peerAffinity, String(pid)], { encoding: "utf8" });
-      if (result.status !== 0) throw new Error(`failed to pin worker: ${result.stderr}`);
+      const result = spawnSync("taskset", ["-pc", peerAffinity, String(pid)], {
+        encoding: "utf8",
+      });
+      if (result.status !== 0) {
+        throw new Error(`failed to pin worker: ${result.stderr}`);
+      }
       const status = readFileSync(`/proc/${pid}/status`, "utf8");
       const actual = /^Cpus_allowed_list:\s*(.*)$/m.exec(status)?.[1]?.trim();
-      if (actual !== peerAffinity) throw new Error(`worker affinity is ${actual}, expected ${peerAffinity}`);
+      if (actual !== peerAffinity) {
+        throw new Error(
+          `worker affinity is ${actual}, expected ${peerAffinity}`,
+        );
+      }
     }
     const peerCpu = () => {
+      if (workerRuntime !== "process") return undefined;
       try {
-        return Number(readFileSync(`/proc/${pid}/schedstat`, "utf8").split(" ")[0]);
-      } catch { return undefined; }
+        return Number(
+          readFileSync(`/proc/${pid}/schedstat`, "utf8").split(" ")[0],
+        );
+      } catch {
+        return undefined;
+      }
     };
     for (let i = 0; i < warmup; i++) await guardedRoundTrip();
     const peerCpuStart = peerCpu();
@@ -109,12 +177,20 @@ if (isMain) {
       timings[Math.max(0, Math.ceil(p * timings.length) - 1)]!;
     console.log(JSON.stringify({
       variant: process.env.KC_VARIANT,
-      transport: "pool-process",
+      transport: `pool-${workerRuntime}`,
       runtime: "node",
       runtime_version: process.versions.node,
-      topology: "one process worker",
+      topology: `one ${workerRuntime} worker`,
+      slots_per_direction: 32,
+      payload_arena_bytes_per_direction: 256 * 1024,
+      native_doorbell_requested: nativeDoorbell,
+      host_cpu_scope: workerRuntime === "thread"
+        ? "whole process, including worker thread"
+        : "host process",
       peer_cpu_affinity: peerAffinity,
       value_kind: valueKind,
+      byte_validation: valueKind === "bytes" ? "Buffer.compare" : undefined,
+      text_kind: valueKind === "string" ? textKind : undefined,
       max_in_flight: concurrency,
       batch_size: batch,
       batch_style: batchStyle,
@@ -132,7 +208,8 @@ if (isMain) {
       max_ms: timings[timings.length - 1],
       host_cpu_ms: (usage.user + usage.system) / 1000,
       peer_cpu_ms: peerCpuStart !== undefined && peerCpuEnd !== undefined
-        ? (peerCpuEnd - peerCpuStart) / 1_000_000 : undefined,
+        ? (peerCpuEnd - peerCpuStart) / 1_000_000
+        : undefined,
     }));
   } finally {
     clearTimeout(timer);

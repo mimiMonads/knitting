@@ -732,3 +732,20 @@ test("allocator random overlap stress keeps allocator consistent", () => {
   registry.updateTable();
   assertAllocatorInvariants(registry, live);
 });
+
+test("bounded arenas report backpressure and reuse released regions", () => {
+  const registry = register({
+    lockSector: new SharedArrayBuffer(LOCK_SECTOR_BYTE_LENGTH),
+    maxByteLength: 128,
+  });
+  const first = registry.allocRegion(64);
+  const second = registry.allocRegion(64);
+  assert.equal(registry.regionStart(first), 0);
+  assert.equal(registry.regionStart(second), 64);
+  assert.equal(registry.allocRegion(1), -1);
+  registry.free(first);
+  const reused = registry.allocRegion(64);
+  assert.notEqual(reused, -1);
+  assert.equal(registry.regionStart(reused), 0);
+  assert.equal(registry.allocRegion(64), -1);
+});

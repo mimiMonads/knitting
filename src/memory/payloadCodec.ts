@@ -586,7 +586,10 @@ export const encodePayload = ({
     }
   })();
 
-  const registryHandle = register({ lockSector });
+  const registryHandle = register({
+    lockSector,
+    maxByteLength: resolvedPayloadConfig.payloadMaxByteLength,
+  });
   const { allocTask, setSlotLength, tagTaskSlot, free } = registryHandle;
   const { allocRegion, regionStart } = registryHandle;
   const {

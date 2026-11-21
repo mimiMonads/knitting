@@ -47,5 +47,4 @@ export type {
   KnitChannelMetadata,
   KnitChannelProxy,
   KnitChannelSyncOptions,
-  KnitChannelWaitStrategy,
 } from "./src/channel/knit-channel.ts";

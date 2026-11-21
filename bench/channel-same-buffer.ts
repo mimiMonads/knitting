@@ -1,6 +1,5 @@
 // Same-process diagnostic: both endpoints receive the exact same SAB object.
 import { KnitChannel } from "../src/channel/knit-channel.ts";
-const waitStrategy = process.env.KC_WAIT === "poll" ? "poll" : "atomics";
 const samples = Number(process.env.KC_SAMPLES ?? 3000);
 const warmup = Number(process.env.KC_WARMUP ?? 300);
 if (![samples, warmup].every((n) => Number.isSafeInteger(n) && n > 0)) {
@@ -8,7 +7,6 @@ if (![samples, warmup].every((n) => Number.isSafeInteger(n) && n > 0)) {
 }
 let memory: SharedArrayBuffer;
 const owner = KnitChannel.create({
-  waitStrategy,
   creator: {
     createSharedMemory(options) {
       const size = typeof options === "number" ? options : options.size;
@@ -26,7 +24,6 @@ const owner = KnitChannel.create({
   },
 });
 const peer = KnitChannel.connect(owner.toMetadata(), {
-  waitStrategy,
   mapper: {
     mapSharedMemory({ size }) {
       return {
@@ -68,7 +65,7 @@ try {
   timings.sort((a, b) => a - b);
   console.log(JSON.stringify({
     topology: "same process and same SAB object",
-    wait_strategy: waitStrategy,
+    wait_strategy: "dispatcher-poll",
     samples,
     warmup,
     p50_ms: timings[Math.ceil(samples * .5) - 1],

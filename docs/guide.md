@@ -1736,6 +1736,21 @@ node --no-warnings --experimental-transform-types bench/startup.ts --named-proce
 
 For a file-by-file orientation, see [map.md](../map.md).
 
+## Standalone channels
+
+`KnitChannel` uses the existing worker codec’s 32 slots per direction, recycled
+task shells, and a coalesced JavaScript dispatcher. It preserves FIFO delivery
+and resolves sends after the peer decodes them. It currently supports Node.js on
+Linux and requires the shared-memory mapping addon.
+
+Use `notifyPeer` and `wake()` with an existing process IPC or MessagePort
+connection to wake idle endpoints without occupying libuv workers. Both ends
+must wire the notification source; payloads remain in shared memory. Without a
+notification source, the dispatcher polls and backs off, which increases idle
+wakeup latency. See the
+[standalone channel API and examples](../README.md#standalone-channels) for
+setup, lifecycle, and dispatcher controls.
+
 ## License
 
 Apache-2.0

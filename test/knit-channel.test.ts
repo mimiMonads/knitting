@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import test from "./_runner.ts";
+import runtimeTest from "./_runner.ts";
 import { KnitChannel } from "../src/channel/knit-channel.ts";
+import {
+  DEFAULT_NODE_FUTEX_ADDON,
+  loadNodeFutexAddon,
+} from "../src/connections/node.ts";
 import {
   getDefaultProcessSharedBufferPrimitives,
   ProcessSharedBuffer,
@@ -14,6 +18,68 @@ const pair = () => {
   const peer = KnitChannel.connect(owner.toMetadata(), { functions });
   return { owner, peer };
 };
+
+const nativeWaitAvailable = (() => {
+  if (
+    process.platform !== "linux" || !!process.versions.bun ||
+    "Deno" in globalThis
+  ) return false;
+  try {
+    return !!(loadNodeFutexAddon().waitU32Async ||
+      loadNodeFutexAddon(DEFAULT_NODE_FUTEX_ADDON).waitU32Async);
+  } catch {
+    return false;
+  }
+})();
+const channelAvailable = process.platform === "linux" &&
+  !process.versions.bun && !("Deno" in globalThis);
+const test = channelAvailable ? runtimeTest : runtimeTest.skip;
+
+test("native wait resumes an otherwise idle event loop", {
+  skip: !nativeWaitAvailable,
+}, async () => {
+  let addon = loadNodeFutexAddon();
+  if (!addon.waitU32Async) addon = loadNodeFutexAddon(DEFAULT_NODE_FUTEX_ADDON);
+  const word = new Int32Array(new SharedArrayBuffer(4));
+  const wait = addon.waitU32Async!(word.buffer, 0, 0, 1000);
+  const timeout = setTimeout(() => {}, 500);
+  try {
+    setTimeout(() => {
+      Atomics.store(word, 0, 1);
+      addon.wakeU32(word.buffer, 0, 1);
+    }, 20);
+    const start = performance.now();
+    await wait;
+    assert.ok(
+      performance.now() - start < 250,
+      "wait did not resume until another event",
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+test("dispatcher preserves ordering, yields to timers, and closes cleanly", async () => {
+  const owner = KnitChannel.create();
+  const peer = KnitChannel.connect(owner.toMetadata());
+  try {
+    const receives = Array.from({ length: 12 }, () => peer.waitAsync());
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const sends = Array.from({ length: 12 }, (_, i) => owner.send(0, i));
+    assert.deepEqual(
+      (await Promise.all(receives)).map((r) => r.value?.value),
+      Array.from({ length: 12 }, (_, i) => i),
+    );
+    await Promise.all(sends);
+    const waiting = peer.waitAsync();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    owner.close();
+    assert.equal((await waiting).done, true);
+  } finally {
+    await owner.shutdown();
+    await peer.shutdown();
+  }
+});
 
 test("channel exchanges frames by function, proxy, and numeric id in order", async () => {
   const { owner, peer } = pair();
@@ -71,9 +137,30 @@ test("channel waits without blocking timers and close ends pending receives", as
   }
 });
 
+test("waitAsync receives the next message and wakes on closure", async () => {
+  const { owner, peer } = pair();
+  try {
+    const next = peer.waitAsync();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const send = owner.send(0, 1);
+    assert.equal((await next).value?.value, 1);
+    await send;
+    const pending = peer.waitAsync();
+    owner.close();
+    assert.equal((await pending).done, true);
+  } finally {
+    await owner.shutdown();
+    await peer.shutdown();
+  }
+});
+
 test("channel rejects duplicate attachment, invalid targets and closed sends", async () => {
   const { owner, peer } = pair();
   try {
+    assert.throws(
+      () => KnitChannel.connect({ ...owner.toMetadata(), version: 0 } as any),
+      /invalid channel metadata/,
+    );
     assert.throws(
       () => KnitChannel.connect(owner.toMetadata()),
       /already connected/,
@@ -88,12 +175,12 @@ test("channel rejects duplicate attachment, invalid targets and closed sends", a
   }
 });
 
-for (const waitStrategy of ["poll", "atomics"] as const) {
+for (const doorbell of [false, true]) {
   test(
-    `named channel works between independently spawned processes (${waitStrategy})`,
+    `named channel works between independently spawned processes (IPC doorbell: ${doorbell})`,
     {
       timeout: 10000,
-      skip: process.platform === "darwin" && !!process.versions.bun,
+      skip: !channelAvailable,
     },
     async () => {
       const { spawn } = await import("node:child_process");
@@ -103,8 +190,13 @@ for (const waitStrategy of ["poll", "atomics"] as const) {
       }`;
       const owner = KnitChannel.create({
         functions,
-        waitStrategy,
         memory: { mode: "create", name },
+        dispatcher: { stallFreeLoops: 0 },
+        notifyPeer: doorbell
+          ? () => {
+            if (child.connected) child.send(0, () => {});
+          }
+          : undefined,
       });
       const { fileURLToPath } = await import("node:url");
       const fixture = fileURLToPath(
@@ -117,8 +209,12 @@ for (const waitStrategy of ["poll", "atomics"] as const) {
       const child = spawn(process.execPath, [
         ...args,
         JSON.stringify(owner.toMetadata()),
-        waitStrategy,
-      ], { stdio: ["ignore", "pipe", "pipe"] });
+      ], {
+        stdio: doorbell
+          ? ["ignore", "pipe", "pipe", "ipc"]
+          : ["ignore", "pipe", "pipe"],
+      });
+      if (doorbell) child.on("message", () => owner.wake());
       let stderr = "";
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (data) => stderr += data);
@@ -165,6 +261,44 @@ test("concurrent receives preserve order and pending sends reject on close", asy
     await peer.shutdown();
   }
 });
+
+test(
+  "sends during serialization preserve FIFO and acknowledgements under backpressure",
+  { timeout: 5000 },
+  async () => {
+    for (const prefixCount of [0, 8]) {
+      const { owner, peer } = pair();
+      let nested: Promise<void> | undefined;
+      try {
+        const prefix = Array.from(
+          { length: prefixCount },
+          (_, index) => new Uint8Array(32000).fill(index),
+        );
+        const sends = prefix.map((value) => owner.send(7, value));
+        const outerValue = { value: "x".repeat(32000) };
+        sends.push(owner.send(7, {
+          toJSON() {
+            nested ??= owner.send(7, "nested");
+            return outerValue;
+          },
+        }));
+        const received = await Promise.all(
+          Array.from({ length: prefixCount + 2 }, () => peer.next()),
+        );
+        assert.deepEqual(received.map((message) => message.value?.value), [
+          ...prefix,
+          outerValue,
+          "nested",
+        ]);
+        assert.ok(nested);
+        await Promise.all([...sends, nested]);
+      } finally {
+        await owner.shutdown();
+        await peer.shutdown();
+      }
+    }
+  },
+);
 
 test("bad payloads do not poison later sends", async () => {
   const { owner, peer } = pair();
@@ -319,8 +453,7 @@ test("creator signals an idle peer in another process to shut down", {
   }
 });
 
-test("shared-SAB endpoints notify publication and acknowledgement waiters", async () => {
-  if (typeof Atomics.waitAsync !== "function") return;
+test("shared-SAB endpoints drain publications and acknowledgements", async () => {
   let memory: SharedArrayBuffer;
   const owner = KnitChannel.create({
     creator: {
@@ -354,20 +487,12 @@ test("shared-SAB endpoints notify publication and acknowledgement waiters", asyn
       },
     },
   });
-  const originalNotify = Atomics.notify;
-  let woken = 0;
-  Atomics.notify = (array, index, count) => {
-    const result = originalNotify(array as Int32Array, index, count);
-    woken += result;
-    return result;
-  };
   try {
     const received = peer.next();
     await new Promise((resolve) => setTimeout(resolve, 1));
     const sent = owner.send(1, "hello");
     assert.equal((await received).value?.value, "hello");
     await sent;
-    assert.ok(woken >= 2, `expected both waiters to be notified, got ${woken}`);
     const pending = Array.from({ length: 40 }, (_, i) => owner.send(1, i));
     const reads = Array.from({ length: 40 }, () => peer.next());
     const values = await Promise.all(reads);
@@ -377,7 +502,6 @@ test("shared-SAB endpoints notify publication and acknowledgement waiters", asyn
     );
     await Promise.all(pending);
   } finally {
-    Atomics.notify = originalNotify;
     await owner.shutdown();
     await peer.shutdown();
   }
@@ -527,7 +651,7 @@ test("synchronous encoder failures settle safely before later sends", async () =
 
 for (const peerMode of ["sync", "async"] as const) {
   test(
-    `Atomics notifications work with a ${peerMode} peer sharing a SAB across threads`,
+    `dispatcher works with a ${peerMode} peer sharing a SAB across threads`,
     {
       timeout: 15000,
       skip: !!process.versions.bun || "Deno" in globalThis,
@@ -579,26 +703,6 @@ for (const peerMode of ["sync", "async"] as const) {
         worker.on("error", reject);
         worker.on("exit", resolve);
       });
-      const originalWaitAsync = Atomics.waitAsync;
-      let woken = 0;
-      if (peerMode === "sync") {
-        Atomics.waitAsync = ((
-          array: Int32Array,
-          index: number,
-          expected: number,
-          timeout?: number,
-        ) => {
-          const result = originalWaitAsync(array, index, expected, timeout);
-          if (!result.async) return result;
-          return {
-            async: true,
-            value: Promise.resolve(result.value).then((status) => {
-              if (status === "ok") woken++;
-              return status;
-            }),
-          };
-        }) as typeof Atomics.waitAsync;
-      }
       try {
         await Promise.race([
           ready,
@@ -612,19 +716,17 @@ for (const peerMode of ["sync", "async"] as const) {
           const sent = owner.send(1, 123);
           assert.equal((await reply).value?.value, 123);
           await sent;
-          assert.ok(woken >= 1, "sync peer should notify the async host");
         } else {
           await new Promise((resolve) => setTimeout(resolve, 10));
           for (let i = 0; i < 20; i++) {
             owner.sendSync(1, i, { timeoutMs: 5000 });
             assert.equal(owner.nextSync({ timeoutMs: 5000 }).value?.value, i);
           }
-          assert.ok(await stats >= 1, "sync host should notify the async peer");
+          await stats;
         }
         await owner.shutdown();
         assert.equal(await exited, 0);
       } finally {
-        Atomics.waitAsync = originalWaitAsync;
         await owner.shutdown();
         await worker.terminate();
       }
@@ -632,7 +734,7 @@ for (const peerMode of ["sync", "async"] as const) {
   );
 }
 
-test("closed endpoints do not announce async waiters after their mapping is released", async () => {
+test("closed endpoints do not touch shared control words after their mapping is released", async () => {
   const owner = KnitChannel.create();
   await owner.shutdown();
   const originalOr = Atomics.or;
@@ -646,3 +748,224 @@ test("closed endpoints do not announce async waiters after their mapping is rele
     Atomics.or = originalOr;
   }
 });
+
+test("FIFO survives repeated slot wraparound with mixed payloads and receive styles", async () => {
+  const { owner, peer } = pair();
+  try {
+    for (let round = 0; round < 20; round++) {
+      const values = Array.from({ length: 97 }, (_, index) => {
+        const n = round * 97 + index;
+        return index % 3 === 0
+          ? `message-${n}-é`
+          : index % 3 === 1
+          ? { n }
+          : new Uint8Array([n & 255, 42]);
+      });
+      const sends = values.map((value) => owner.send(7, value));
+      const received = [];
+      for (let index = 0; index < values.length; index++) {
+        // nextSync can consume a decoded batch after an async receive. Fall
+        // back to next() when the event loop must publish the queued remainder.
+        const message = index % 32 === 1
+          ? peer.nextSync({ timeoutMs: 1000 })
+          : await peer.next();
+        received.push(message.value?.value);
+      }
+      assert.deepEqual(received, values);
+      await Promise.all(sends);
+    }
+  } finally {
+    await owner.shutdown();
+    await peer.shutdown();
+  }
+});
+
+test("channel progresses while the libuv worker pool is occupied", {
+  timeout: 10000,
+}, async () => {
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const child = spawn(process.execPath, [
+    "--no-warnings",
+    "--experimental-transform-types",
+    fileURLToPath(
+      new URL("./fixtures/knit-channel-libuv-peer.ts", import.meta.url),
+    ),
+  ], {
+    env: { ...process.env, UV_THREADPOOL_SIZE: "1" },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", resolve);
+    });
+    assert.equal(code, 0, stderr);
+  } finally {
+    child.kill();
+  }
+});
+
+test("shutdown resolves decoded sends and rejects queued sends", async () => {
+  const { owner, peer } = pair();
+  const settled: Promise<unknown>[] = [];
+  try {
+    // Keep rejection handlers installed before shutdown, including for queued
+    // work beyond the codec's 32 slots.
+    for (let index = 0; index < 65; index++) {
+      settled.push(owner.send(0, index).then(() => "received", () => "closed"));
+    }
+    assert.equal((await peer.next()).value?.value, 0);
+    await owner.shutdown();
+    const results = await Promise.all(settled);
+    assert.deepEqual(results.slice(0, 32), new Array(32).fill("received"));
+    assert.deepEqual(results.slice(32), new Array(33).fill("closed"));
+  } finally {
+    await owner.shutdown();
+    await peer.shutdown();
+  }
+});
+
+test("encoding errors settle independently during a batch and shutdown", async () => {
+  const { owner, peer } = pair();
+  try {
+    const bad = assert.rejects(
+      owner.send(0, new Uint8Array(40000)),
+      /payload|KNT_ERROR/i,
+    );
+    const sends = Array.from(
+      { length: 70 },
+      (_, index) => owner.send(0, index),
+    );
+    const received = await Promise.all(
+      Array.from({ length: 70 }, () => peer.next()),
+    );
+    assert.deepEqual(
+      received.map((message) => message.value?.value),
+      Array.from({ length: 70 }, (_, index) => index),
+    );
+    await Promise.all([bad, ...sends]);
+    const closingError = assert.rejects(
+      owner.send(0, new Uint8Array(40000)),
+      /payload|KNT_ERROR|closed/i,
+    );
+    await owner.shutdown();
+    await closingError;
+  } finally {
+    await owner.shutdown();
+    await peer.shutdown();
+  }
+});
+
+test(
+  "MessagePort notifications wake parked receives, acknowledgements, and shutdown",
+  { timeout: 10000 },
+  async () => {
+    const { MessageChannel } = await import("node:worker_threads");
+    const { port1, port2 } = new MessageChannel();
+    let rings = 0;
+    const owner = KnitChannel.create({
+      dispatcher: { stallFreeLoops: 0 },
+      notifyPeer: () => {
+        rings++;
+        port1.postMessage(null);
+      },
+    });
+    const peer = KnitChannel.connect(owner.toMetadata(), {
+      dispatcher: { stallFreeLoops: 0 },
+      notifyPeer: () => {
+        rings++;
+        port2.postMessage(null);
+      },
+    });
+    port1.on("message", () => owner.wake());
+    port2.on("message", () => peer.wake());
+    try {
+      for (let round = 0; round < 4; round++) {
+        const receives = Array.from({ length: 100 }, () => peer.next());
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const sends = Array.from(
+          { length: 100 },
+          (_, index) => owner.send(7, round * 100 + index),
+        );
+        assert.deepEqual(
+          (await Promise.all(receives)).map((message) => message.value?.value),
+          Array.from({ length: 100 }, (_, index) => round * 100 + index),
+        );
+        await Promise.all(sends);
+      }
+      assert.ok(
+        rings > 0,
+        "parked dispatcher did not use the notification source",
+      );
+      assert.ok(rings < 400, "notifications were not coalesced");
+      const stopped = peer.shutdownOnSignal();
+      const waiting = peer.next();
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      await owner.shutdown();
+      assert.equal((await waiting).done, true);
+      await stopped;
+    } finally {
+      await owner.shutdown();
+      await peer.shutdown();
+      port1.close();
+      port2.close();
+    }
+  },
+);
+
+test(
+  "notification watchdog recovers a dropped ring",
+  { timeout: 5000 },
+  async () => {
+    const owner = KnitChannel.create({
+      notifyPeer: () => {},
+      dispatcher: { stallFreeLoops: 0 },
+    });
+    const peer = KnitChannel.connect(owner.toMetadata(), {
+      dispatcher: { stallFreeLoops: 0 },
+    });
+    // The watchdog is intentionally unref'd, just like the original runtime's.
+    const keepAlive = setTimeout(() => {}, 4000);
+    try {
+      const received = peer.next();
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const sent = owner.send(7, "recover");
+      assert.equal((await received).value?.value, "recover");
+      await sent;
+    } finally {
+      clearTimeout(keepAlive);
+      await owner.shutdown();
+      await peer.shutdown();
+    }
+  },
+);
+
+test(
+  "large dynamic payloads apply arena backpressure without rejecting valid sends",
+  { timeout: 10000 },
+  async () => {
+    const { owner, peer } = pair();
+    try {
+      const values = Array.from(
+        { length: 80 },
+        (_, index) =>
+          index % 2
+            ? "é".repeat(15000) + `-${index}`
+            : new Uint8Array(32000).fill(index),
+      );
+      const sent = Promise.all(values.map((value) => owner.send(7, value)));
+      const received = await Promise.all(values.map(() => peer.next()));
+      assert.deepEqual(received.map((message) => message.value?.value), values);
+      await sent;
+    } finally {
+      await owner.shutdown();
+      await peer.shutdown();
+    }
+  },
+);

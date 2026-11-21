@@ -49,6 +49,12 @@ export type NodeFutexWaitResult =
   | "timed-out";
 
 export type NodeFutexAddon = {
+  waitU32Async?: (
+    buffer: ArrayBuffer | SharedArrayBuffer,
+    byteOffset: number,
+    expected: number,
+    timeoutMs: number,
+  ) => Promise<void>;
   waitU32: (
     buffer: ArrayBuffer | SharedArrayBuffer,
     byteOffset: number,

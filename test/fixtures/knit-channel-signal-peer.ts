@@ -1,7 +1,8 @@
 import { KnitChannel } from "../../src/channel/knit-channel.ts";
+import { writeSync } from "node:fs";
 
 const channel = KnitChannel.connect(process.argv[2]!);
 const stopped = channel.shutdownOnSignal();
-process.stdout.write("READY\n");
+writeSync(1, "READY\n");
 await stopped;
-process.stdout.write("STOPPED\n");
+writeSync(1, "STOPPED\n");

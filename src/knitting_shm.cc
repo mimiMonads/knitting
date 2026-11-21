@@ -8,6 +8,7 @@
 
 #include <node.h>
 #include <v8.h>
+#include <uv.h>
 
 #include <atomic>
 #include <cerrno>
@@ -422,6 +423,81 @@ void WaitU32(const v8::FunctionCallbackInfo<v8::Value>& args) {
   ThrowErrno(isolate, "futex wait failed", saved);
 }
 
+struct AsyncWait {
+  uv_work_t work;
+  v8::Isolate* isolate;
+  v8::Global<v8::Context> context;
+  v8::Global<v8::Promise::Resolver> resolver;
+  std::shared_ptr<v8::BackingStore> backing;
+  uint32_t* ptr;
+  uint32_t expected;
+  timespec timeout;
+  int result;
+  int error;
+};
+
+void WaitU32Async(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  auto* isolate = args.GetIsolate();
+  uint32_t* ptr = nullptr;
+  uint32_t expected = 0;
+  timespec timeout;
+  timespec* timeout_ptr = nullptr;
+  if (!GetU32Pointer(args, &ptr) || !ReadU32Argument(args, 2, &expected) ||
+      !ReadTimeout(args, 3, &timeout, &timeout_ptr)) return;
+  if (timeout_ptr == nullptr) {
+    ThrowType(isolate, "async wait requires a finite timeout");
+    return;
+  }
+  std::shared_ptr<v8::BackingStore> backing;
+  if (!GetBackingStore(isolate, args[0], &backing)) return;
+  auto context = isolate->GetCurrentContext();
+  auto resolver = v8::Promise::Resolver::New(context).ToLocalChecked();
+  auto* state = new AsyncWait{};
+  state->work.data = state;
+  state->isolate = isolate;
+  state->context.Reset(isolate, context);
+  state->resolver.Reset(isolate, resolver);
+  state->backing = std::move(backing);
+  state->ptr = ptr;
+  state->expected = expected;
+  state->timeout = timeout;
+  int rc = uv_queue_work(node::GetCurrentEventLoop(isolate), &state->work,
+    [](uv_work_t* work) {
+      auto* s = static_cast<AsyncWait*>(work->data);
+      s->result = FutexWait(s->ptr, s->expected, &s->timeout);
+      s->error = s->result == 0 ? 0 : errno;
+    },
+    [](uv_work_t* work, int status) {
+      auto* s = static_cast<AsyncWait*>(work->data);
+      auto* isolate = s->isolate;
+      v8::HandleScope scope(isolate);
+      auto context = s->context.Get(isolate);
+      v8::Context::Scope context_scope(context);
+      auto resolver = s->resolver.Get(isolate);
+      if (status != 0 || (s->result != 0 && s->error != EAGAIN &&
+          s->error != EINTR && s->error != ETIMEDOUT)) {
+        (void)resolver->Reject(context, v8::Exception::Error(
+          v8::String::NewFromUtf8Literal(isolate, "native async wait failed")));
+      } else {
+        (void)resolver->Resolve(context, v8::Undefined(isolate));
+      }
+      s->resolver.Reset();
+      s->context.Reset();
+      delete s;
+      // libuv invokes this callback outside Node's normal JS callback scope.
+      // Run promise continuations even when no other event wakes the loop.
+      isolate->PerformMicrotaskCheckpoint();
+    });
+  if (rc != 0) {
+    state->resolver.Reset();
+    state->context.Reset();
+    delete state;
+    ThrowType(isolate, "could not queue native async wait");
+    return;
+  }
+  args.GetReturnValue().Set(resolver->GetPromise());
+}
+
 void WakeU32(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
 
@@ -463,14 +539,16 @@ void Yield(const v8::FunctionCallbackInfo<v8::Value>& args) {
   std::this_thread::yield();
 }
 
-void Initialize(v8::Local<v8::Object> exports) {
+void Initialize(v8::Local<v8::Object> exports, v8::Local<v8::Value>,
+                v8::Local<v8::Context>, void*) {
   NODE_SET_METHOD(exports, "waitU32", WaitU32);
+  NODE_SET_METHOD(exports, "waitU32Async", WaitU32Async);
   NODE_SET_METHOD(exports, "wakeU32", WakeU32);
   NODE_SET_METHOD(exports, "notifyU32", WakeU32);
   NODE_SET_METHOD(exports, "sleep", Sleep);
   NODE_SET_METHOD(exports, "yield", Yield);
 }
 
-NODE_MODULE(NODE_GYP_MODULE_NAME, Initialize)
+NODE_MODULE_CONTEXT_AWARE(NODE_GYP_MODULE_NAME, Initialize)
 
 }  // namespace knitting_shm

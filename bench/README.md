@@ -266,23 +266,58 @@ KC_TRANSPORT=tcp KC_BYTES=8 KC_WARMUP=50 KC_SAMPLES=250 \
 
 Compare the one-worker pool with
 `node --no-warnings --experimental-transform-types bench/channel-pool.ts`; it
-uses the same environment variables.
+uses the same payload, batch, sample, and warmup environment variables.
+`KC_POOL_RUNTIME=process` (default) uses one Node process worker;
+`KC_POOL_RUNTIME=thread` uses one worker thread. The harness fixes both directions
+at 32 slots and 256 KiB arenas, uses the same object/byte/string fixtures and
+validation as the channel, and leaves the worker's default spin/park policy in
+place. `KC_NATIVE_DOORBELL=1` opts into the existing native thread completion
+bridge; it defaults off. Thread-pool host CPU includes the worker thread,
+whereas process-pool host CPU excludes its separate worker process. See the
+[worker-host comparison](reports/channel-vs-worker-host-2026-11-19.md) for
+sustained throughput, warmup sensitivity, and optimization candidates.
+
+Use `KC_VALUE=string` with the channel and WebSocket harnesses to send text
+frames. `KC_TEXT=ascii` (default) or `KC_TEXT=unicode` selects ASCII or `é`;
+`KC_BYTES` is the UTF-8 size and must be even for Unicode. See the
+[string measurements](reports/channel-strings-2026-11-19.md).
+
+`KC_VALUE=object` measures a nested JSON object on both transports, with
+`KC_BYTES` specifying its exact serialized size (default 128 bytes). The echo
+peer parses and re-encodes each object, and every returned object is validated.
+Object workloads require `KC_BATCH_STYLE=messages`. Byte comparisons use
+`Buffer.compare` for full-content validation on both transports. See the
+[object, byte, and string comparison](reports/channel-types-2026-11-19.md)
+for repeated 128-byte and 4 KiB workloads, including single echoes and batches.
 
 Use `KC_BYTES` from 1 to 32768; the packed buffer is limited to 32768 bytes.
 For TCP and Unix streams, `KC_INFLIGHT` limits outstanding fixed-size records
 (default: the batch size). TCP and Unix are streams, so the harness reconstructs
-records by byte count rather than treating socket chunks as messages. The
-harness also runs with `bun run` and `deno run -A --no-check`. Each transport creates a separate peer process; TCP
+records by byte count rather than treating socket chunks as messages. Each transport creates a separate peer process; TCP
 needs permission to bind loopback. Run benchmarks sequentially and alternate
 transport order. See [the initial measurements](reports/knit-channel.md) for
 results and limits.
 
-`KC_WAIT=atomics` (the default) enables bounded `Atomics.waitAsync` waits on
-both channel endpoints; `KC_WAIT=poll` selects timer polling. For the same-SAB
-diagnostic, run
-`KC_WAIT=atomics node --no-warnings --experimental-transform-types bench/channel-same-buffer.ts`.
-That harness constructs two endpoints in one process using the exact same SAB
-object; it is not a process-worker benchmark.
+The channel benchmark uses the original JavaScript dispatcher pattern on Node.js
+and Linux. It connects the two processes through a coalesced IPC doorbell, with
+payloads and acknowledgements in shared memory. `KC_DOORBELL=0` measures the
+polling fallback. `KC_STALL_FREE_LOOPS` and `KC_MAX_BACKOFF_MS` configure the
+same dispatcher controls on both endpoints.
+
+The echo peer defaults to `KC_ECHO_MODE=queued`: it receives the next request
+without awaiting acknowledgement of the previous reply. `KC_ECHO_MODE=serial`
+retains that acknowledgement wait for an isolated comparison. Each direction
+has 32 published codec slots; additional sends queue locally. `send()` still
+resolves only after decoding, and all response validation remains timed.
+
+`KC_IDLE_MS=50` inserts a pause before each batch to measure wakeup after idle.
+The pause is excluded from batch latency but included in elapsed time, CPU
+measurement, and throughput. Compare these latency figures separately from
+saturated throughput. See the [dispatcher investigation](reports/channel-dispatcher-2026-11-19.md)
+for the before/after measurements and the polling fallback’s idle limitation.
+
+The same-buffer diagnostic uses two endpoints in one process with polling;
+it is not a process-worker benchmark.
 
 `KC_SYNC=1` uses `sendSync()` and `nextSync()` on both endpoints. The peer
 busy-waits in a separate process; the host performs each echo synchronously.
@@ -327,3 +362,9 @@ host independently and use a different allowed CPU. `bench/channel-number-compar
 reconstructs the recorded baseline and alternates it with the current code; see
 the [numeric channel report](reports/channel-number-2026-10-28.md) for commands,
 tracing details, and raw results.
+
+The [small channel transaction report](reports/channel-small-2026-11-20.md)
+compares the channel before and after dispatcher optimizations, with bytes,
+strings, numbers, and objects. It separates one echo in flight from 100 queued
+independent messages and includes the process worker host as a reference.
+The report links raw captures and a patch that reconstructs its baseline.
