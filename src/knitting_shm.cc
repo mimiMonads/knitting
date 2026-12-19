@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -25,7 +26,19 @@
 #include <sys/syscall.h>
 #endif
 #include <time.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+// WinBase.h keeps a legacy `Yield()` macro that would rewrite the export below.
+#ifdef Yield
+#undef Yield
+#endif
+
+#include <mutex>
+#include <unordered_map>
+#else
 #include <unistd.h>
 #endif
 
@@ -291,24 +304,26 @@ bool GetBackingStore(
   return false;
 }
 
+// Reads (buffer, byteOffset) starting at args[index].
 bool GetU32Pointer(
   const v8::FunctionCallbackInfo<v8::Value>& args,
+  int index,
   uint32_t** out
 ) {
   v8::Isolate* isolate = args.GetIsolate();
 
-  if (args.Length() < 2) {
+  if (args.Length() < index + 2) {
     ThrowType(isolate, "expected buffer and byteOffset");
     return false;
   }
 
   std::shared_ptr<v8::BackingStore> backing;
-  if (!GetBackingStore(isolate, args[0], &backing)) {
+  if (!GetBackingStore(isolate, args[index], &backing)) {
     return false;
   }
 
   size_t offset = 0;
-  if (!ReadSizeArgument(args, 1, &offset)) {
+  if (!ReadSizeArgument(args, index + 1, &offset)) {
     return false;
   }
 
@@ -377,7 +392,7 @@ void WaitU32(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
 
   uint32_t* ptr = nullptr;
-  if (!GetU32Pointer(args, &ptr)) {
+  if (!GetU32Pointer(args, 0, &ptr)) {
     return;
   }
 
@@ -442,7 +457,7 @@ void WaitU32Async(const v8::FunctionCallbackInfo<v8::Value>& args) {
   uint32_t expected = 0;
   timespec timeout;
   timespec* timeout_ptr = nullptr;
-  if (!GetU32Pointer(args, &ptr) || !ReadU32Argument(args, 2, &expected) ||
+  if (!GetU32Pointer(args, 0, &ptr) || !ReadU32Argument(args, 2, &expected) ||
       !ReadTimeout(args, 3, &timeout, &timeout_ptr)) return;
   if (timeout_ptr == nullptr) {
     ThrowType(isolate, "async wait requires a finite timeout");
@@ -502,7 +517,7 @@ void WakeU32(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
 
   uint32_t* ptr = nullptr;
-  if (!GetU32Pointer(args, &ptr)) {
+  if (!GetU32Pointer(args, 0, &ptr)) {
     return;
   }
 
@@ -539,6 +554,274 @@ void Yield(const v8::FunctionCallbackInfo<v8::Value>& args) {
   std::this_thread::yield();
 }
 
+#ifdef _WIN32
+// WakeByAddress is keyed to a virtual address, so a host cannot wake a process
+// worker parked on the same page mapped elsewhere in the child. A named
+// semaphore is the cross-process doorbell instead: the host releases it where
+// it would futex-wake, and the child blocks on it rather than polling. Its
+// maximum count is 1, so a release before the wait is kept (no lost wake) and
+// a burst of releases collapses into a single early return.
+std::mutex wake_semaphore_mutex;
+std::unordered_map<uint32_t, HANDLE> wake_semaphores;
+uint32_t next_wake_semaphore_id = 1;
+
+void ThrowWin32(v8::Isolate* isolate, const char* message, DWORD err) {
+  std::string full = std::string(message) + " (Win32 error " +
+    std::to_string(err) + ")";
+  isolate->ThrowException(v8::Exception::Error(
+    v8::String::NewFromUtf8(isolate, full.c_str()).ToLocalChecked()
+  ));
+}
+
+bool ReadWideName(
+  const v8::FunctionCallbackInfo<v8::Value>& args,
+  int index,
+  std::wstring* out
+) {
+  v8::Isolate* isolate = args.GetIsolate();
+  if (args.Length() <= index || !args[index]->IsString()) {
+    ThrowType(isolate, "semaphore name must be a string");
+    return false;
+  }
+
+  v8::String::Utf8Value value(isolate, args[index]);
+  int wide_len = value.length() == 0 ? 0 : MultiByteToWideChar(
+    CP_UTF8,
+    0,
+    *value,
+    value.length(),
+    nullptr,
+    0
+  );
+  if (wide_len <= 0) {
+    ThrowType(isolate, "semaphore name must be a non-empty UTF-8 string");
+    return false;
+  }
+
+  out->assign(static_cast<size_t>(wide_len), L'\0');
+  MultiByteToWideChar(
+    CP_UTF8,
+    0,
+    *value,
+    value.length(),
+    out->data(),
+    wide_len
+  );
+  return true;
+}
+
+// Matches ReadTimeout: absent or negative waits forever. Rounds up so a
+// sub-millisecond park still blocks instead of returning at once.
+bool ReadWaitMillis(
+  const v8::FunctionCallbackInfo<v8::Value>& args,
+  int index,
+  DWORD* out
+) {
+  *out = INFINITE;
+  if (args.Length() <= index || args[index]->IsUndefined() || args[index]->IsNull()) {
+    return true;
+  }
+
+  v8::Isolate* isolate = args.GetIsolate();
+  if (!args[index]->IsNumber()) {
+    ThrowType(isolate, "timeoutMs must be a number");
+    return false;
+  }
+
+  double timeout_ms = args[index]->NumberValue(isolate->GetCurrentContext())
+    .FromMaybe(-1);
+  if (timeout_ms != timeout_ms) {
+    ThrowRange(isolate, "timeoutMs must not be NaN");
+    return false;
+  }
+  if (timeout_ms < 0) return true;
+
+  double ceiled = std::ceil(timeout_ms);
+  *out = ceiled >= static_cast<double>(INFINITE)
+    ? INFINITE
+    : static_cast<DWORD>(ceiled);
+  return true;
+}
+
+uint32_t RegisterWakeSemaphore(HANDLE handle) {
+  std::lock_guard<std::mutex> lock(wake_semaphore_mutex);
+  uint32_t id = next_wake_semaphore_id++;
+  if (next_wake_semaphore_id == 0) next_wake_semaphore_id = 1;
+  wake_semaphores.emplace(id, handle);
+  return id;
+}
+
+bool FindWakeSemaphore(
+  const v8::FunctionCallbackInfo<v8::Value>& args,
+  int index,
+  HANDLE* out
+) {
+  uint32_t id = 0;
+  if (!ReadU32Argument(args, index, &id)) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(wake_semaphore_mutex);
+  auto found = wake_semaphores.find(id);
+  if (found == wake_semaphores.end()) {
+    ThrowRange(args.GetIsolate(), "unknown wake semaphore id");
+    return false;
+  }
+
+  *out = found->second;
+  return true;
+}
+
+void SetWakeSemaphoreId(
+  const v8::FunctionCallbackInfo<v8::Value>& args,
+  HANDLE handle
+) {
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(
+    args.GetIsolate(),
+    RegisterWakeSemaphore(handle)
+  ));
+}
+
+void CreateWakeSemaphore(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+
+  std::wstring name;
+  if (!ReadWideName(args, 0, &name)) {
+    return;
+  }
+
+  HANDLE handle = CreateSemaphoreW(nullptr, 0, 1, name.c_str());
+  DWORD err = GetLastError();
+  if (handle == nullptr) {
+    ThrowWin32(isolate, "CreateSemaphoreW failed", err);
+    return;
+  }
+  // The name is meant to be private to one host/worker pair; never share a
+  // doorbell with whoever created it first.
+  if (err == ERROR_ALREADY_EXISTS) {
+    CloseHandle(handle);
+    ThrowWin32(isolate, "wake semaphore already exists", err);
+    return;
+  }
+
+  SetWakeSemaphoreId(args, handle);
+}
+
+void OpenWakeSemaphore(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+
+  std::wstring name;
+  if (!ReadWideName(args, 0, &name)) {
+    return;
+  }
+
+  HANDLE handle = OpenSemaphoreW(
+    SYNCHRONIZE | SEMAPHORE_MODIFY_STATE,
+    FALSE,
+    name.c_str()
+  );
+  if (handle == nullptr) {
+    ThrowWin32(isolate, "OpenSemaphoreW failed", GetLastError());
+    return;
+  }
+
+  SetWakeSemaphoreId(args, handle);
+}
+
+// Same contract as waitU32: returns "changed" without blocking when the word
+// no longer holds `expected`, so callers keep their futex-style re-check.
+void WaitWakeSemaphoreU32(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+
+  HANDLE handle = nullptr;
+  if (!FindWakeSemaphore(args, 0, &handle)) {
+    return;
+  }
+
+  uint32_t* ptr = nullptr;
+  if (!GetU32Pointer(args, 1, &ptr)) {
+    return;
+  }
+
+  uint32_t expected = 0;
+  if (!ReadU32Argument(args, 3, &expected)) {
+    return;
+  }
+
+  DWORD millis = INFINITE;
+  if (!ReadWaitMillis(args, 4, &millis)) {
+    return;
+  }
+
+  if (AtomicLoadU32(ptr) != expected) {
+    args.GetReturnValue().Set(
+      v8::String::NewFromUtf8Literal(isolate, "changed")
+    );
+    return;
+  }
+
+  DWORD rc = WaitForSingleObject(handle, millis);
+  if (rc == WAIT_OBJECT_0) {
+    args.GetReturnValue().Set(
+      v8::String::NewFromUtf8Literal(isolate, "woken")
+    );
+    return;
+  }
+  if (rc == WAIT_TIMEOUT) {
+    args.GetReturnValue().Set(
+      v8::String::NewFromUtf8Literal(isolate, "timed-out")
+    );
+    return;
+  }
+
+  ThrowWin32(isolate, "WaitForSingleObject failed", GetLastError());
+}
+
+void PostWakeSemaphore(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+
+  HANDLE handle = nullptr;
+  if (!FindWakeSemaphore(args, 0, &handle)) {
+    return;
+  }
+
+  if (ReleaseSemaphore(handle, 1, nullptr)) {
+    args.GetReturnValue().Set(v8::Integer::New(isolate, 1));
+    return;
+  }
+
+  // A wake is already pending; the waiter will see this publication too.
+  DWORD err = GetLastError();
+  if (err == ERROR_TOO_MANY_POSTS) {
+    args.GetReturnValue().Set(v8::Integer::New(isolate, 0));
+    return;
+  }
+
+  ThrowWin32(isolate, "ReleaseSemaphore failed", err);
+}
+
+void CloseWakeSemaphore(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  uint32_t id = 0;
+  if (!ReadU32Argument(args, 0, &id)) {
+    return;
+  }
+
+  HANDLE handle = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(wake_semaphore_mutex);
+    auto found = wake_semaphores.find(id);
+    if (found != wake_semaphores.end()) {
+      handle = found->second;
+      wake_semaphores.erase(found);
+    }
+  }
+
+  args.GetReturnValue().Set(
+    v8::Boolean::New(args.GetIsolate(), handle != nullptr && CloseHandle(handle))
+  );
+}
+#endif
+
 void Initialize(v8::Local<v8::Object> exports, v8::Local<v8::Value>,
                 v8::Local<v8::Context>, void*) {
   NODE_SET_METHOD(exports, "waitU32", WaitU32);
@@ -547,6 +830,13 @@ void Initialize(v8::Local<v8::Object> exports, v8::Local<v8::Value>,
   NODE_SET_METHOD(exports, "notifyU32", WakeU32);
   NODE_SET_METHOD(exports, "sleep", Sleep);
   NODE_SET_METHOD(exports, "yield", Yield);
+#ifdef _WIN32
+  NODE_SET_METHOD(exports, "createWakeSemaphore", CreateWakeSemaphore);
+  NODE_SET_METHOD(exports, "openWakeSemaphore", OpenWakeSemaphore);
+  NODE_SET_METHOD(exports, "waitWakeSemaphoreU32", WaitWakeSemaphoreU32);
+  NODE_SET_METHOD(exports, "postWakeSemaphore", PostWakeSemaphore);
+  NODE_SET_METHOD(exports, "closeWakeSemaphore", CloseWakeSemaphore);
+#endif
 }
 
 NODE_MODULE_CONTEXT_AWARE(NODE_GYP_MODULE_NAME, Initialize)

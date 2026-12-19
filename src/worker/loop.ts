@@ -126,6 +126,7 @@ export const workerMainLoop = async (
     processCompletionDoorbell,
     processAsyncPark,
     processNativeWait,
+    processWakeSemaphore,
     denoCompletionDoorbell,
     nodeCompletionDoorbell,
     totalNumberOfThread,
@@ -262,7 +263,7 @@ export const workerMainLoop = async (
   const a_load = Atomics.load;
   const nativeWaitU32 = processNativeWait === false
     ? undefined
-    : getProcessWorkerNativeWaitU32();
+    : getProcessWorkerNativeWaitU32(processWakeSemaphore);
 
   await runWorkerBootstrap({
     bootstrap: workerOptions?.bootstrap,

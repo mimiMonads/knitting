@@ -25,6 +25,12 @@ const futexChildPath = fileURLToPath(
     import.meta.url,
   ),
 );
+const wakeSemaphoreChildPath = fileURLToPath(
+  new URL(
+    "./fixtures/probes/wake_semaphore_child.ts",
+    import.meta.url,
+  ),
+);
 const require = createRequire(import.meta.url);
 
 const versions = (globalThis as typeof globalThis & {
@@ -87,6 +93,17 @@ type FutexAddon = {
     expected: number,
     timeoutMs?: number,
   ) => "woken" | "changed" | "interrupted" | "timed-out";
+  createWakeSemaphore?: (name: string) => number;
+  openWakeSemaphore?: (name: string) => number;
+  waitWakeSemaphoreU32?: (
+    id: number,
+    buffer: ArrayBuffer | SharedArrayBuffer,
+    byteOffset: number,
+    expected: number,
+    timeoutMs?: number,
+  ) => "woken" | "changed" | "interrupted" | "timed-out";
+  postWakeSemaphore?: (id: number) => number;
+  closeWakeSemaphore?: (id: number) => boolean;
 };
 
 type ChildProcessExitEmitter = {
@@ -171,6 +188,22 @@ const nativeCrossProcessFutexTest =
     crossProcessFutexAddonProbe.addon === undefined
     ? test.skip
     : test;
+// Windows only, and only in prebuilds that export the semaphore.
+const wakeSemaphoreProbe: NativeAddonProbe<FutexAddon> =
+  futexAddonProbe.addon === undefined
+    ? futexAddonProbe
+    : nodeProcess?.platform !== "win32"
+    ? { skipReason: "wake semaphore is Windows-only" }
+    : typeof futexAddonProbe.addon.createWakeSemaphore !== "function"
+    ? { skipReason: "futex addon predates the wake semaphore" }
+    : futexAddonProbe;
+const wakeSemaphoreTest = wakeSemaphoreProbe.skipReason === undefined
+  ? test
+  : test.skip;
+const makeWakeSemaphoreName = () =>
+  `Local\\knitting_test_wake_${process.pid}_${
+    Math.random().toString(36).slice(2, 10)
+  }`;
 
 nativeFutexTest(
   nativeTestName(
@@ -449,5 +482,98 @@ nativeCrossProcessFutexTest(
     assert.match(parsed.waitResult, /^(woken|changed)$/);
     assert.equal(parsed.value, 42);
     assert.equal(typeof parsed.parentWakeCount, "number");
+  },
+);
+
+wakeSemaphoreTest(
+  nativeTestName(
+    "wake semaphore keeps one pending wake and honors the word check",
+    wakeSemaphoreProbe,
+  ),
+  () => {
+    const futex = wakeSemaphoreProbe.addon!;
+    const name = makeWakeSemaphoreName();
+    const id = futex.createWakeSemaphore!(name);
+    const sab = new SharedArrayBuffer(8);
+    const wait = (expected: number, timeoutMs: number) =>
+      futex.waitWakeSemaphoreU32!(id, sab, 4, expected, timeoutMs);
+    try {
+      assert.throws(() => futex.createWakeSemaphore!(name), /already exists/);
+
+      assert.equal(wait(0, 1), "timed-out");
+
+      // A post before the wait is kept, and a burst collapses into one wake.
+      assert.equal(futex.postWakeSemaphore!(id), 1);
+      assert.equal(futex.postWakeSemaphore!(id), 0);
+      assert.equal(wait(0, 5000), "woken");
+      assert.equal(wait(0, 1), "timed-out");
+
+      // A changed word returns at once and leaves the pending wake in place.
+      Atomics.store(new Int32Array(sab), 1, 7);
+      futex.postWakeSemaphore!(id);
+      assert.equal(wait(0, 5000), "changed");
+      assert.equal(wait(7, 5000), "woken");
+    } finally {
+      assert.equal(futex.closeWakeSemaphore!(id), true);
+    }
+    assert.equal(futex.closeWakeSemaphore!(id), false);
+    assert.throws(() => futex.postWakeSemaphore!(id), /unknown wake semaphore/);
+  },
+);
+
+wakeSemaphoreTest(
+  nativeTestName(
+    "wake semaphore wakes a waiter parked in another process",
+    wakeSemaphoreProbe,
+  ),
+  async () => {
+    const futex = wakeSemaphoreProbe.addon!;
+    const name = makeWakeSemaphoreName();
+    const id = futex.createWakeSemaphore!(name);
+    try {
+      const child = spawn(
+        process.execPath,
+        [
+          ...process.execArgv,
+          wakeSemaphoreChildPath,
+          name,
+          wakeSemaphoreProbe.path!,
+        ],
+        { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout!.setEncoding("utf8");
+      child.stderr!.setEncoding("utf8");
+      child.stdout!.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr!.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const exited = new Promise<number | null>((resolve) => {
+        (child as unknown as ChildProcessExitEmitter).on(
+          "exit",
+          (code) => resolve(code),
+        );
+      });
+
+      const deadline = Date.now() + 5000;
+      while (!stdout.includes("ready\n") && Date.now() < deadline) {
+        await delay(5);
+      }
+      assert.match(stdout, /ready\n/, stderr);
+      // Let the child reach its 10s park before ringing.
+      await delay(100);
+      futex.postWakeSemaphore!(id);
+
+      assert.equal(await exited, 0, stderr || stdout);
+      const parsed = JSON.parse(stdout.trim().split(/\n/).at(-1) ?? "{}");
+      assert.equal(parsed.waitResult, "woken");
+      // Woken by the post, not by its 10s timeout.
+      assert.ok(parsed.waitedMs < 5000, `waited ${parsed.waitedMs}ms`);
+    } finally {
+      futex.closeWakeSemaphore!(id);
+    }
   },
 );

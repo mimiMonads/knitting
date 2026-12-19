@@ -6,7 +6,7 @@
 // off Node: nothing.
 export const createProcessSharedMemoryAllocator = (): undefined => undefined;
 
-export const createProcessWorkerNativeSignalNotifier = (): undefined =>
+export const createProcessWorkerNativeSignal = (): undefined =>
   undefined;
 
 export const cleanupProcessWorkerMemoryQuietly = (): void => {};

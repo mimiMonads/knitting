@@ -75,16 +75,11 @@ const a_pause: ((n: number) => void) | undefined = "pause" in Atomics
   ? (Atomics.pause as (n: number) => void)
   : undefined;
 const runtimeGlobals = globalThis as typeof globalThis & {
-  Deno?: unknown;
   process?: {
     platform?: string;
-    versions?: { bun?: string; node?: string };
+    versions?: { bun?: string };
   };
 };
-const isPlainNodeWindows = runtimeGlobals.process?.platform === "win32" &&
-  typeof runtimeGlobals.process?.versions?.node === "string" &&
-  runtimeGlobals.process?.versions?.bun === undefined &&
-  runtimeGlobals.Deno === undefined;
 
 // Bun on Windows requires special handling for short waits and process rings.
 export const IS_BUN_WINDOWS = runtimeGlobals.process?.platform === "win32" &&
@@ -95,10 +90,10 @@ const BUN_WINDOWS_MIN_WAIT_MS = 2;
 const floorBunWindowsWait = (ms: number): number =>
   IS_BUN_WINDOWS && ms < BUN_WINDOWS_MIN_WAIT_MS ? BUN_WINDOWS_MIN_WAIT_MS : ms;
 
-// Windows process workers cannot be woken through the native address-based
-// wait, so cap their wait to 1ms and let polling rediscover work.
+// A native wait that no host wake can reach (Windows without the wake
+// semaphore) clamps its own timeout; see getProcessWorkerNativeWaitU32.
 const nativeWaitTimeoutMs = (parkMs?: number): number =>
-  isPlainNodeWindows ? 1 : Number.isFinite(parkMs) ? parkMs! : Infinity;
+  Number.isFinite(parkMs) ? parkMs! : Infinity;
 
 const pollingWaitTimeoutMs = (parkMs?: number): number =>
   floorBunWindowsWait(

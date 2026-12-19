@@ -73,6 +73,23 @@ export type NodeFutexAddon = {
   ) => number;
   sleep?: (milliseconds?: number) => void;
   yield?: () => void;
+  /**
+   * Windows only: a named semaphore that wakes a process worker across the
+   * process boundary, which `wakeU32` cannot do there. Ids are process-local.
+   */
+  createWakeSemaphore?: (name: string) => number;
+  openWakeSemaphore?: (name: string) => number;
+  /** `waitU32` that blocks on the semaphore instead of the address. */
+  waitWakeSemaphoreU32?: (
+    id: number,
+    buffer: ArrayBuffer | SharedArrayBuffer,
+    byteOffset: number,
+    expected: number,
+    timeoutMs?: number,
+  ) => NodeFutexWaitResult;
+  /** Returns 0 when a wake was already pending. */
+  postWakeSemaphore?: (id: number) => number;
+  closeWakeSemaphore?: (id: number) => boolean;
 };
 
 type NodeModuleBuiltin = {

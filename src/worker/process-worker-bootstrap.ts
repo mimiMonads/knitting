@@ -18,7 +18,10 @@ import {
 } from "../connections/process-shared-buffer.ts";
 import { createBunConnectionPrimitives } from "../connections/bun.ts";
 import { createDenoConnectionPrimitives } from "../connections/deno.ts";
-import { loadNodeFutexAddon } from "../connections/node.ts";
+import {
+  loadNodeFutexAddon,
+  type NodeFutexAddon,
+} from "../connections/node.ts";
 import type { SharedMemoryMapping } from "../connections/types.ts";
 import type { NativeWaitU32 } from "./timers.ts";
 
@@ -59,16 +62,41 @@ type ProcessLikeWithIpc = NonNullable<ReturnType<typeof getNodeProcess>> & {
   ) => unknown;
 };
 
-export const getProcessWorkerNativeWaitU32 = ():
-  | NativeWaitU32
-  | undefined => {
+export const getProcessWorkerNativeWaitU32 = (
+  wakeSemaphore?: string,
+): NativeWaitU32 | undefined => {
   if (!RUNTIME_IS_PROCESS_WORKER || RUNTIME !== "node") return undefined;
 
+  let futex: NodeFutexAddon;
   try {
-    return loadNodeFutexAddon().waitU32;
+    futex = loadNodeFutexAddon();
   } catch {
     return undefined;
   }
+
+  const { openWakeSemaphore, waitWakeSemaphoreU32 } = futex;
+  if (
+    wakeSemaphore !== undefined &&
+    typeof openWakeSemaphore === "function" &&
+    typeof waitWakeSemaphoreU32 === "function"
+  ) {
+    try {
+      const id = openWakeSemaphore(wakeSemaphore);
+      return (buffer, byteOffset, expected, timeoutMs) =>
+        waitWakeSemaphoreU32(id, buffer, byteOffset, expected, timeoutMs);
+    } catch {
+      // Fall through to the address wait.
+    }
+  }
+
+  const waitU32 = futex.waitU32;
+  // WakeByAddress cannot reach another process, so without the semaphore no
+  // host wake arrives here: poll every 1ms instead of sleeping out parkMs.
+  if (getNodeProcess()?.platform === "win32") {
+    return (buffer, byteOffset, expected, timeoutMs) =>
+      waitU32(buffer, byteOffset, expected, Math.min(timeoutMs ?? 1, 1));
+  }
+  return waitU32;
 };
 
 const isProcessSharedBufferMetadata = (

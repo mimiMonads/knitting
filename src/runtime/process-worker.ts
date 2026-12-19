@@ -46,6 +46,7 @@ import {
 import {
   createNodeConnectionPrimitives,
   loadNodeFutexAddon,
+  type NodeFutexAddon,
 } from "../connections/node.ts";
 import { loadNodeNativeAddon } from "../connections/node-addons.ts";
 import { detectPosixPlatform } from "../connections/posix.ts";
@@ -987,23 +988,76 @@ const processWorkerCommand = ({
     : [...commandPrefix, ...command] as [string, ...string[]];
 };
 
-export const createProcessWorkerNativeSignalNotifier = ({
-  processRuntime,
-  signal,
-}: {
-  processRuntime: ProcessWorkerRuntime | undefined;
-  signal: Int32Array;
-}): (() => void) | undefined => {
-  if (RUNTIME !== "node" || processRuntime !== "node") return undefined;
+export type ProcessWorkerNativeSignal = {
+  notify: () => void;
+  /**
+   * Named semaphore the child must wait on. Set on Windows, where `wakeU32`
+   * cannot reach a waiter in another process.
+   */
+  wakeSemaphore?: string;
+  close: () => void;
+};
 
+const createWindowsWakeSemaphore = (
+  futex: NodeFutexAddon,
+  thread: number,
+): ProcessWorkerNativeSignal | undefined => {
+  const { createWakeSemaphore, postWakeSemaphore, closeWakeSemaphore } = futex;
+  if (
+    typeof createWakeSemaphore !== "function" ||
+    typeof postWakeSemaphore !== "function" ||
+    typeof closeWakeSemaphore !== "function"
+  ) return undefined;
+
+  const name = `Local\\${makeProcessWorkerMemoryName(thread, "kwake")}`;
+  let id: number;
   try {
-    const futex = loadNodeFutexAddon();
-    return () => {
-      futex.wakeU32(signal.buffer, signal.byteOffset, 1);
-    };
+    id = createWakeSemaphore(name);
   } catch {
     return undefined;
   }
+  let open = true;
+  return {
+    notify: () => {
+      if (open) postWakeSemaphore(id);
+    },
+    wakeSemaphore: name,
+    close: () => {
+      if (!open) return;
+      open = false;
+      closeWakeSemaphore(id);
+    },
+  };
+};
+
+export const createProcessWorkerNativeSignal = ({
+  processRuntime,
+  signal,
+  thread,
+}: {
+  processRuntime: ProcessWorkerRuntime | undefined;
+  signal: Int32Array;
+  thread: number;
+}): ProcessWorkerNativeSignal | undefined => {
+  if (RUNTIME !== "node" || processRuntime !== "node") return undefined;
+
+  let futex: NodeFutexAddon;
+  try {
+    futex = loadNodeFutexAddon();
+  } catch {
+    return undefined;
+  }
+  // Prebuilds without the semaphore keep the futex path; their Windows child
+  // falls back to polling (see getProcessWorkerNativeWaitU32).
+  const semaphore = isWindowsRuntimeHost()
+    ? createWindowsWakeSemaphore(futex, thread)
+    : undefined;
+  return semaphore ?? {
+    notify: () => {
+      futex.wakeU32(signal.buffer, signal.byteOffset, 1);
+    },
+    close: () => {},
+  };
 };
 
 /**

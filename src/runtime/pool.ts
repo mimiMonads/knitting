@@ -4,7 +4,7 @@ import {
   createProcessSharedMemoryAllocator,
   createProcessStealMemoryLayout,
   createProcessWorkerMemoryLayout,
-  createProcessWorkerNativeSignalNotifier,
+  createProcessWorkerNativeSignal,
   type ProcessSharedMemoryBacking,
   type ProcessStealMemoryLayout,
   processWorkerUsesIpc,
@@ -681,10 +681,12 @@ export const spawnWorkerContext = ({
     thread,
   });
   const signalBox = signals;
-  const nativeNotifySignal = createProcessWorkerNativeSignalNotifier({
+  const nativeSignal = createProcessWorkerNativeSignal({
     processRuntime: processWorkerRuntime,
     signal: signalBox.opView,
+    thread,
   });
+  const nativeNotifySignal = nativeSignal?.notify;
 
   const queue = stealPool?.sharedQueue ?? createHostTxQueue({
     lock,
@@ -904,6 +906,7 @@ export const spawnWorkerContext = ({
     processNativeWait: useProcessWorkerRuntime
       ? nativeNotifySignal !== undefined
       : undefined,
+    processWakeSemaphore: nativeSignal?.wakeSemaphore,
     denoCompletionDoorbell: canUseDenoCompletionDoorbell
       ? denoCompletionDoorbell.pointer
       : undefined,
@@ -939,17 +942,22 @@ export const spawnWorkerContext = ({
     ? permission.node.flags.filter(isNodePermissionExecFlag)
     : [];
   if (processWorkerMemory !== undefined) {
-    worker = spawnProcessWorker({
-      workerUrl,
-      bootPayload: toProcessWorkerBootPayload(
-        workerDataPayload,
-        processWorkerMemory,
-      ),
-      memory: processWorkerMemory,
-      processRuntime: processWorkerRuntime!,
-      commandPrefix: processWorkerCommandPrefix,
-      permission,
-    });
+    try {
+      worker = spawnProcessWorker({
+        workerUrl,
+        bootPayload: toProcessWorkerBootPayload(
+          workerDataPayload,
+          processWorkerMemory,
+        ),
+        memory: processWorkerMemory,
+        processRuntime: processWorkerRuntime!,
+        commandPrefix: processWorkerCommandPrefix,
+        permission,
+      });
+    } catch (error) {
+      nativeSignal?.close();
+      throw error;
+    }
   } else if (HAS_NODE_WORKER_THREADS) {
     try {
       // The flags the worker actually started with.
@@ -1112,6 +1120,7 @@ export const spawnWorkerContext = ({
     nodeWorker.on("exit", (code: unknown) => {
       deactivateStealConsumer();
       nodeCompletionDoorbell?.close();
+      nativeSignal?.close();
       if (closedReason !== undefined) return;
       if (stopRequested) {
         markWorkerClosed("THREAD_CLOSED", "Thread closed");
@@ -1213,6 +1222,7 @@ export const spawnWorkerContext = ({
       const awaitExit = processWorkerMemory !== undefined;
       const termination = terminateWorkerQuietly(worker, awaitExit);
       if (awaitExit) await termination;
+      nativeSignal?.close();
       cleanupProcessWorkerMemoryQuietly(processWorkerMemory);
     },
     lock,

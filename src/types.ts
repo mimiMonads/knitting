@@ -72,6 +72,8 @@ type WorkerData = {
   processAsyncPark?: boolean;
   /** Host has a native notifier matching the process worker's blocking wait. */
   processNativeWait?: boolean;
+  /** Windows: named semaphore the host releases to wake this process worker. */
+  processWakeSemaphore?: string;
   /** Process-local Deno callback pointer for waking the host completion pump. */
   denoCompletionDoorbell?: bigint;
   /** Process-local Node uv_async handle for waking the host completion pump. */
@@ -602,8 +604,9 @@ type WorkerTimers = {
    * Process workers with a timeout above 1 use up to 50 short wait attempts
    * after progress before returning to this timeout.
    * Node process workers use native cross-process wakes when both sides can
-   * load the addon; otherwise they poll at intervals capped at 1ms. Plain
-   * Node on Windows also caps native waits at 1ms.
+   * load the addon; otherwise they poll at intervals capped at 1ms. On
+   * Windows that wake is a named semaphore; an addon without it also polls
+   * at 1ms.
    */
   parkMs?: number;
   /**
