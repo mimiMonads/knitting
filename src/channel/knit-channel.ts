@@ -528,7 +528,7 @@ export class KnitChannel<F extends KnitChannelFunctions = KnitChannelFunctions>
         this.#pump.notify();
       } else if (this.#backoffTimer === undefined) {
         this.#backoffTimer = setTimeout(this.#onBackoff, 1000);
-        this.#backoffTimer.unref?.();
+        (this.#backoffTimer as { unref?: () => void }).unref?.();
       }
     } else if (this.#backoffTimer === undefined) {
       const delay = Math.min(

@@ -10,6 +10,12 @@ import {
   ProcessSharedBuffer,
 } from "../src/connections/process-shared-buffer.ts";
 
+// Deno's Node compatibility declarations omit inherited EventEmitter methods.
+type NodeEvents = {
+  on: (event: string, listener: (...args: any[]) => void) => void;
+  once: (event: string, listener: (...args: any[]) => void) => void;
+};
+
 const square = (n: number) => n * n;
 const greet = (name: string) => `hello ${name}`;
 const functions = { square, greet };
@@ -214,13 +220,14 @@ for (const doorbell of [false, true]) {
           ? ["ignore", "pipe", "pipe", "ipc"]
           : ["ignore", "pipe", "pipe"],
       });
-      if (doorbell) child.on("message", () => owner.wake());
+      const events = child as unknown as NodeEvents;
+      if (doorbell) events.on("message", () => owner.wake());
       let stderr = "";
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (data) => stderr += data);
+      child.stderr!.setEncoding("utf8");
+      child.stderr!.on("data", (data) => stderr += data);
       const exited = new Promise<number | null>((resolve, reject) => {
-        child.on("error", reject);
-        child.on("exit", resolve);
+        events.on("error", reject);
+        events.on("exit", resolve);
       });
       try {
         const send = owner.send(square, 12);
@@ -433,8 +440,9 @@ test("creator signals an idle peer in another process to shut down", {
     if (stdout.includes("READY\n")) readyResolve();
   });
   const exit = new Promise<number | null>((resolve, reject) => {
-    child.on("error", reject);
-    child.on("exit", resolve);
+    const events = child as unknown as NodeEvents;
+    events.on("error", reject);
+    events.on("exit", resolve);
   });
   try {
     await Promise.race([
@@ -539,8 +547,9 @@ test("synchronous channels exchange frames between busy processes", {
     stderr += data;
   });
   const exited = new Promise<number | null>((resolve, reject) => {
-    child.on("error", reject);
-    child.on("exit", resolve);
+    const events = child as unknown as NodeEvents;
+    events.on("error", reject);
+    events.on("exit", resolve);
   });
   try {
     for (let index = 0; index < 100; index++) {
@@ -695,13 +704,14 @@ for (const peerMode of ["sync", "async"] as const) {
       const stats = new Promise<number>((resolve) => {
         statsResolve = resolve;
       });
-      worker.on("message", (message: { type: string; woken?: number }) => {
+      const events = worker as unknown as NodeEvents;
+      events.on("message", (message: { type: string; woken?: number }) => {
         if (message.type === "ready") readyResolve();
         if (message.type === "stats") statsResolve(message.woken!);
       });
       const exited = new Promise<number>((resolve, reject) => {
-        worker.on("error", reject);
-        worker.on("exit", resolve);
+        events.on("error", reject);
+        events.on("exit", resolve);
       });
       try {
         await Promise.race([
@@ -802,8 +812,9 @@ test("channel progresses while the libuv worker pool is occupied", {
   });
   try {
     const code = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", resolve);
+      const events = child as unknown as NodeEvents;
+      events.once("error", reject);
+      events.once("exit", resolve);
     });
     assert.equal(code, 0, stderr);
   } finally {
