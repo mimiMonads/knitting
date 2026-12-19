@@ -12,6 +12,9 @@ separate processes. Calls use shared memory, and results come back as promises.
 
 Website: [js.knitting.run](https://js.knitting.run/)
 
+A separate, experimental [Python prototype](python/README.md) is also available
+in this repository.
+
 For agents, the website provides a compact documentation map in
 [`llms.txt`](https://js.knitting.run/llms.txt) and full documentation in
 [`llms-full.txt`](https://js.knitting.run/llms-full.txt).
